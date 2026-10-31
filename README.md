@@ -202,6 +202,17 @@ linkedin service status             # port і extensionUrl: ws://127.0.0.1:50123
 
 Помилка на stderr: `{"error":{"code":"RATE_LIMIT","message":"...","retryAt":1730000000000}}`.
 
+## Skill для Claude Code
+
+`skills/linkedin-cli-usage/SKILL.md` пояснює агенту, як користуватися CLI: перевірка стану, формат виводу, правило preview і `--confirm`, ліміти, `unverified`, типові сценарії. Сам CLI працює і без skill. Встановлення з клону репозиторію:
+
+```
+mkdir -p ~/.claude/skills/linkedin-cli-usage
+cp skills/linkedin-cli-usage/SKILL.md ~/.claude/skills/linkedin-cli-usage/SKILL.md
+```
+
+Skill посилається на `--help` як на джерело істини; після зміни команд чи прапорців його треба перечитати й оновити разом з версією.
+
 ## Реліз
 
 Релізи робить git-хук `.githooks/pre-push`: реліз у GitHub створюється при `git push` тега `v*`. Chrome Web Store не використовується.
