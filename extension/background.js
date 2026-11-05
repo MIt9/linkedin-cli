@@ -1739,7 +1739,14 @@ async function outward(fn) {
 
 // One composer at a time.
 let chain = Promise.resolve();
-const serial = (fn) => { const p = chain.then(fn); chain = p.catch(() => {}); return p; };
+// A call that never settles must not hold the chain forever: the next call starts after `chainLimit` ms
+// (the hung one is orphaned; the service has already failed its job). Read-only tools get a short limit, see READ_ONLY below.
+let chainLimit = 20 * 60000;
+const serial = (fn) => {
+  const p = chain.then(fn), limit = chainLimit;
+  chain = Promise.race([p.catch(() => {}), new Promise((r) => setTimeout(r, limit))]);
+  return p;
+};
 
 // ---------- Tool handlers ----------
 
@@ -1835,6 +1842,16 @@ const handlers = {
     return { ok: true, selected: tabId };
   },
 };
+
+// Read-only tools release the chain after 3 min. serial() runs synchronously inside the handler, so chainLimit can be set around the call.
+// Keep in sync with READ_ONLY in src/tools.ts (tests/queue.test.ts checks it).
+const READ_ONLY = ['listScheduled', 'searchPeople', 'getProfile', 'listNotifications', 'searchJobs', 'getJob', 'jobTracker',
+  'searchPosts', 'listInvitations', 'listConversations', 'readConversation', 'listMyPosts', 'getComments',
+  'unansweredComments', 'snapshot', 'readPage', 'listTabs', 'useTab'];
+for (const name of READ_ONLY) {
+  const h = handlers[name];
+  if (h) handlers[name] = (args) => { chainLimit = 3 * 60000; try { return h(args); } finally { chainLimit = 20 * 60000; } };
+}
 
 // ---------- Boot ----------
 

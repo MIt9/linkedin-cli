@@ -8,7 +8,7 @@ import { pinnedId } from "./ext";
 import { OWN_HEADER, portInUse } from "./client";
 import { CliError, fail } from "./errors";
 import { FINAL, parseRateLimit, Queue, type Job } from "./queue";
-import { BUDGET, CHECK_ONLY, DID_OUTWARD, HANDLERS, isOutward, needsConfirm } from "./tools";
+import { BUDGET, CHECK_ONLY, DID_OUTWARD, HANDLERS, isOutward, needsConfirm, READ_ONLY } from "./tools";
 import { prepare, verifyScheduled } from "./validate";
 
 const HOUR = 36e5, DAY = 864e5, INVITE_LIMIT = 20;
@@ -38,6 +38,9 @@ export async function startService(cfg: Cfg) {
   const LIMIT_HOUR = envNum("LINKEDIN_CLI_LIMIT_HOUR", 15), LIMIT_DAY = envNum("LINKEDIN_CLI_LIMIT_DAY", 60);
   const GAP_MIN = envNum("LINKEDIN_CLI_GAP_MIN_MS", 20000), GAP_MAX = envNum("LINKEDIN_CLI_GAP_MAX_MS", 30000);
   const CALL_TIMEOUT = envNum("LINKEDIN_CLI_CALL_TIMEOUT_MS", 20 * 60000); // long: per-character typing, video processing
+  // Read-only tools (search, list, get) normally finish in seconds; a stuck one must not hold the single worker for 20 min.
+  const READ_TIMEOUT = Math.min(CALL_TIMEOUT, envNum("LINKEDIN_CLI_READ_TIMEOUT_MS", 3 * 60000));
+  const timeoutFor = (tool: string) => (READ_ONLY.has(tool) ? READ_TIMEOUT : CALL_TIMEOUT);
 
   if (!existsSync(tokenFile)) writeFileSync(tokenFile, randomBytes(32).toString("hex"), { mode: 0o600 });
   chmodSync(tokenFile, 0o600);
@@ -88,11 +91,11 @@ export async function startService(cfg: Cfg) {
     for (const [id, p] of pending) if (p.ws === ws) { pending.delete(id); p.reject(new Error(message)); }
   };
 
-  function send(ws: ServerWebSocket<unknown> | null, tool: string, args: object = {}): Promise<any> {
+  function send(ws: ServerWebSocket<unknown> | null, tool: string, args: object = {}, ms = timeoutFor(tool)): Promise<any> {
     if (!ws) return Promise.reject(new Error("Extension not connected."));
     const id = ++seq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { pending.delete(id); reject(new Error(`${tool} timed out`)); }, CALL_TIMEOUT);
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error(`${tool} timed out`)); }, ms);
       pending.set(id, { ws, resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
       ws.send(JSON.stringify({ id, tool, args }));
     });
@@ -126,6 +129,7 @@ export async function startService(cfg: Cfg) {
   // ---- worker: ONE job at a time, so the browser never runs two things at once ----
   let working = false, wake: ReturnType<typeof setTimeout> | undefined, stopping = false;
   const waiters = new Map<number, (j: Job) => void>();
+  let abortRunning: ((e: Error) => void) | null = null, runningId = 0; // lets `queue cancel` free a stuck read-only job
   const notify = (j: Job) => { const w = waiters.get(j.id); if (w && FINAL.has(j.state)) { waiters.delete(j.id); w(j); } };
 
   async function runJob(job: Job) {
@@ -137,12 +141,15 @@ export async function startService(cfg: Cfg) {
       return notify(j);
     }
     let out: any;
+    runningId = job.id;
     try {
       if (BUDGET.has(job.tool) || CHECK_ONLY.has(job.tool)) {
         const wait = lastOutward() + GAP_MIN + Math.random() * Math.max(0, GAP_MAX - GAP_MIN) - Date.now();
         if (wait > 0) await sleep(wait);
       }
-      out = { result: await send(ws, job.tool, job.args) };
+      const aborted = new Promise<never>((_, rej) => { abortRunning = rej; });
+      aborted.catch(() => {}); // only observed through the race
+      out = { result: await Promise.race([send(ws, job.tool, job.args), aborted]) };
       if (job.tool === "schedule") {
         try {
           const v = typeof out.result?.verified === "boolean" ? out.result.verified : undefined;
@@ -153,9 +160,12 @@ export async function startService(cfg: Cfg) {
       const text = String(e.message);
       if (e.halt || isHaltText(text)) out = { error: isHaltText(text) ? text : `STOPPED. ${e.halt}`, halt: true, reason: e.halt ?? text };
       else out = { error: text, ambiguous: isAmbiguous(text) };
+      if (READ_ONLY.has(job.tool) && /timed out$/.test(text))
+        out.error = `${text} after ${Math.round((Date.now() - t0) / 1000)}s: the extension gave no answer (stuck tab or changed page). Read-only, safe to retry; if it repeats run \`linkedin doctor\` and reload the extension.`;
       const rl = parseRateLimit(text);
       if (rl) out.retryAt = rl;
     }
+    abortRunning = null; runningId = 0;
     const j = q.complete(job.id, out);
     if (out.halt) setHalt(out.reason);
     if (isOutward(job.tool)) {
@@ -246,8 +256,12 @@ export async function startService(cfg: Cfg) {
       const j = q.get(p.id);
       if (!j) fail("NOT_FOUND", `No job ${p.id}`);
       if (p.action === "get") return j;
+      if (j!.state === "running" && READ_ONLY.has(j!.tool) && runningId === p.id && abortRunning) { // outward jobs stay uncancellable: they may already have acted
+        abortRunning(new Error("Cancelled by user while running"));
+        return { jobId: p.id, cancelling: true };
+      }
       const c = q.cancel(p.id);
-      if (!c) fail("INVALID", `Job ${p.id} is ${j!.state}; only queued jobs can be cancelled`);
+      if (!c) fail("INVALID", `Job ${p.id} is ${j!.state}; only queued jobs (or running read-only jobs) can be cancelled`);
       notify(c!);
       return c;
     },

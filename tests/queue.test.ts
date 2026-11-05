@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { fakeExt, sleep, startSvc, type Svc } from "./helpers";
+import { READ_ONLY } from "../src/tools";
 
 describe("queue", () => {
   let svc: Svc;
@@ -81,5 +82,57 @@ describe("crash recovery", () => {
     expect((await svc.run("post", "schedule", "--text", "hello", "--at", at, "--confirm")).code).toBe(4);
     e.close();
     await svc.stop();
+  });
+});
+
+describe("hung read-only jobs", () => {
+  const search = ["job", "search", "--keywords", "React"];
+  test("read-only timeout fails the job with a hint and the next job still runs", async () => {
+    const svc = await startSvc({ LINKEDIN_CLI_READ_TIMEOUT_MS: "200" });
+    let first = true;
+    const e = await fakeExt(svc, { handler: (tool) => (tool === "searchJobs" && first ? ((first = false), new Promise(() => {})) : { ok: tool }) });
+    const j = (await svc.run("queue", "enqueue", "searchJobs", "--args", '{"keywords":"React"}')).json;
+    await sleep(600);
+    const failed = (await svc.run("queue", "get", String(j.jobId))).json;
+    expect(failed.state).toBe("failed");
+    expect(failed.error).toMatch(/timed out after \d+s.*safe to retry.*linkedin doctor/);
+    const r = await svc.run(...search);
+    expect(r.code).toBe(0);
+    e.close();
+    await svc.stop();
+  });
+  test("cancel frees a running read-only job; outward running jobs stay uncancellable", async () => {
+    const svc = await startSvc();
+    const e = await fakeExt(svc, { handler: () => new Promise(() => {}) });
+    const j = (await svc.run("queue", "enqueue", "searchJobs", "--args", '{"keywords":"React"}')).json;
+    for (let i = 0; i < 50 && e.calls.length === 0; i++) await sleep(20);
+    expect((await svc.run("queue", "cancel", String(j.jobId))).code).toBe(0);
+    await sleep(100);
+    expect((await svc.run("queue", "get", String(j.jobId))).json).toMatchObject({ state: "failed", error: "Cancelled by user while running" });
+    const p = (await svc.run("queue", "enqueue", "post", "--args", '{"text":"x"}', "--confirm")).json;
+    for (let i = 0; i < 50 && e.calls.length < 2; i++) await sleep(20);
+    expect((await svc.run("queue", "cancel", String(p.jobId))).code).toBe(2);
+    e.close();
+    await svc.stop();
+  });
+  test("extension disconnect mid-search fails the job and the queue recovers on reconnect", async () => {
+    const svc = await startSvc();
+    const e = await fakeExt(svc, { handler: () => new Promise(() => {}) });
+    const j = (await svc.run("queue", "enqueue", "searchJobs", "--args", '{"keywords":"React"}')).json;
+    for (let i = 0; i < 50 && e.calls.length === 0; i++) await sleep(20);
+    e.close();
+    await sleep(150);
+    expect((await svc.run("queue", "get", String(j.jobId))).json).toMatchObject({ state: "failed", error: expect.stringContaining("disconnected") });
+    const e2 = await fakeExt(svc, { handler: () => ({ ok: true }) });
+    const j2 = (await svc.run("queue", "enqueue", "searchJobs", "--args", '{"keywords":"Vue"}')).json;
+    await sleep(200);
+    expect((await svc.run("queue", "get", String(j2.jobId))).json.state).toBe("done");
+    e2.close();
+    await svc.stop();
+  });
+  test("extension read-only list matches READ_ONLY", async () => {
+    const src = await Bun.file(`${import.meta.dir}/../extension/background.js`).text();
+    const list = /const READ_ONLY = \[([^\]]*)\]/.exec(src)![1]!.match(/'(\w+)'/g)!.map((x) => x.slice(1, -1));
+    expect(new Set(list)).toEqual(READ_ONLY);
   });
 });

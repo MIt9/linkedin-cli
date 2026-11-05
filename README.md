@@ -47,7 +47,7 @@ linkedin doctor
 У терміналі команди друкують зрозумілий текст, у pipe (скрипти, агенти) — JSON, див. «Формат виводу». `install.sh` пише в pipe, тому сам викликає `linkedin extension install --text`, і після `curl ... | sh` ви бачите:
 
 ```
-Extension 0.2.5 installed to /Users/you/.linkedin-cli/extension
+Extension 0.2.6 installed to /Users/you/.linkedin-cli/extension
 Extension ID: pkgbinmnaaomjnafdfocndamjhaaoffl
 Path copied to clipboard
 
@@ -58,7 +58,7 @@ Next, in Chrome:
   4. Click Load unpacked, press Cmd+Shift+G in the folder dialog, paste the path (Cmd+V) and confirm
   5. Then run: linkedin service start && linkedin doctor
 
-Done: linkedin 0.2.5 installed to /Users/you/.local/bin/linkedin.
+Done: linkedin 0.2.6 installed to /Users/you/.local/bin/linkedin.
 Now finish the Chrome steps above; the last one starts the service and checks everything.
 ```
 
@@ -68,7 +68,7 @@ Now finish the Chrome steps above; the last one starts the service and checks ev
 
 ```
 Doctor: 1 of 9 checks FAILED. Do the fix line under each [FAIL], then run linkedin doctor again.
-[ok] binary version: linkedin 0.2.5 (/Users/you/.local/bin/linkedin)
+[ok] binary version: linkedin 0.2.6 (/Users/you/.local/bin/linkedin)
 [FAIL] service running: not running
     fix: Run `linkedin service start`.
 ```
@@ -105,7 +105,7 @@ linkedin extension install   # бере розширення з ./extension
 ```
 $ linkedin service start && linkedin doctor
 Started
-Service: running (pid 33060, port 47851, version 0.2.5)
+Service: running (pid 33060, port 47851, version 0.2.6)
 Extension: NOT connected
   Expected extension ID: pkgbinmnaaomjnafdfocndamjhaaoffl (pinned). Load it from /Users/you/.linkedin-cli/extension in chrome://extensions, then wait up to 30 s.
 Safety: not halted
@@ -186,7 +186,11 @@ linkedin service status             # port і extensionUrl: ws://127.0.0.1:50123
 
 **Розширення Chrome:** відкрийте popup розширення «LinkedIn CLI Bridge» і введіть той самий порт (поле зберігається в `chrome.storage` під ключем `cli_port`, типово `47851`). Готовий URL — поле `extensionUrl` у `linkedin service status`. Після зміни порту переконайтеся, що `service status` показує `connected: true`.
 
-### Коди виходу
+#### Зависання read-only задач
+
+Read-only задача (пошук, списки, читання) без відповіді розширення за 3 хв переходить у `failed` з поясненням і підказкою повторити; чергу вона не блокує. Завислу `running` read-only задачу можна зняти: `linkedin queue cancel <id>`. Outward-задачі так не скасовуються: після 20 хв вони стають `unverified`.
+
+## Коди виходу
 
 | Код | Назва | Значення |
 |---|---|---|
@@ -326,4 +330,4 @@ bun scripts/build.ts      # dist/: бінарник, tar.gz, latest.json
 bun run hooks             # один раз після клонування: git-хуки з .githooks
 ```
 
-Тести запускають справжній сервіс на тимчасовому порту й каталозі та підключають до нього фальшиве розширення. Змінні `LINKEDIN_CLI_LIMIT_HOUR`, `LINKEDIN_CLI_LIMIT_DAY`, `LINKEDIN_CLI_GAP_MIN_MS`, `LINKEDIN_CLI_GAP_MAX_MS`, `LINKEDIN_CLI_CALL_TIMEOUT_MS` існують лише для тестів; не задавайте їх у щоденній роботі. Так само `LINKEDIN_CLI_EXT_SRC` (каталог розширення замість вбудованого), `LINKEDIN_CLI_BINARY_PATH` (який бінарник замінює `update`) і `LINKEDIN_CLI_RELOAD_WAIT_MS`.
+Тести запускають справжній сервіс на тимчасовому порту й каталозі та підключають до нього фальшиве розширення. Змінні `LINKEDIN_CLI_LIMIT_HOUR`, `LINKEDIN_CLI_LIMIT_DAY`, `LINKEDIN_CLI_GAP_MIN_MS`, `LINKEDIN_CLI_GAP_MAX_MS`, `LINKEDIN_CLI_CALL_TIMEOUT_MS`, `LINKEDIN_CLI_READ_TIMEOUT_MS` існують лише для тестів; не задавайте їх у щоденній роботі. Так само `LINKEDIN_CLI_EXT_SRC` (каталог розширення замість вбудованого), `LINKEDIN_CLI_BINARY_PATH` (який бінарник замінює `update`) і `LINKEDIN_CLI_RELOAD_WAIT_MS`.
