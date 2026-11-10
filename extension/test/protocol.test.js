@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 
 const m = { exports: {} };
 new Function('module', readFileSync(new URL('../protocol.js', import.meta.url), 'utf8'))(m);
-const { DEFAULT_PORT, parsePort, wsUrl, compatible, helloMsg, onServerMessage, shouldReload, errorReply, haltError } = m.exports;
+const { DEFAULT_PORT, parsePort, wsUrl, compatible, helloMsg, progressMsg, onServerMessage, shouldReload, errorReply, haltError } = m.exports;
 test('parsePort accepts valid ports', () => {
   for (const [v, n] of [[1024, 1024], [65535, 65535], ['47851', 47851], [' 8080 ', 8080]]) assert.strictEqual(parsePort(v), n);
 });
@@ -31,6 +31,11 @@ test('compatible = same major.minor', () => {
 
 test('hello shape', () => {
   assert.deepStrictEqual(helloMsg('0.8.0', 'abc'), { type: 'hello', version: '0.8.0', extensionId: 'abc' });
+});
+
+test('progressMsg shape', () => {
+  assert.deepStrictEqual(progressMsg(12, 'upload', 25, 'Uploading...'), { type: 'progress', id: 12, step: 'upload', percent: 25, message: 'Uploading...' });
+  assert.deepStrictEqual(progressMsg(15, 'done', undefined, 'Complete'), { type: 'progress', id: 15, step: 'done', message: 'Complete' });
 });
 
 test('ping -> pong, calls dispatch', () => {

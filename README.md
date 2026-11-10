@@ -47,7 +47,7 @@ linkedin doctor
 У терміналі команди друкують зрозумілий текст, у pipe (скрипти, агенти) — JSON, див. «Формат виводу». `install.sh` пише в pipe, тому сам викликає `linkedin extension install --text`, і після `curl ... | sh` ви бачите:
 
 ```
-Extension 0.2.6 installed to /Users/you/.linkedin-cli/extension
+Extension 0.2.7 installed to /Users/you/.linkedin-cli/extension
 Extension ID: pkgbinmnaaomjnafdfocndamjhaaoffl
 Path copied to clipboard
 
@@ -58,7 +58,7 @@ Next, in Chrome:
   4. Click Load unpacked, press Cmd+Shift+G in the folder dialog, paste the path (Cmd+V) and confirm
   5. Then run: linkedin service start && linkedin doctor
 
-Done: linkedin 0.2.6 installed to /Users/you/.local/bin/linkedin.
+Done: linkedin 0.2.7 installed to /Users/you/.local/bin/linkedin.
 Now finish the Chrome steps above; the last one starts the service and checks everything.
 ```
 
@@ -68,7 +68,7 @@ Now finish the Chrome steps above; the last one starts the service and checks ev
 
 ```
 Doctor: 1 of 9 checks FAILED. Do the fix line under each [FAIL], then run linkedin doctor again.
-[ok] binary version: linkedin 0.2.6 (/Users/you/.local/bin/linkedin)
+[ok] binary version: linkedin 0.2.7 (/Users/you/.local/bin/linkedin)
 [FAIL] service running: not running
     fix: Run `linkedin service start`.
 ```
@@ -97,6 +97,8 @@ linkedin extension install   # бере розширення з ./extension
 ### Формат виводу
 
 - `--json` змушує JSON, `--text` — текст; прапорці глобальні (приймає кожна команда) і взаємовиключні (разом — `USAGE`, код 2).
+- `--verbose` / `-v` — показує детальні таймінги підкроків (upload, typing, datepicker, verify тощо) та сумарний час виконання. У тексті виводить блок `Benchmarks:`, у JSON додає поле `timings`.
+- Стрімінг прогресу: тривалі операції (публікація, планування, сканування) виводять живий статус виконання в `stderr` (`⏳ [45%] Typing post text...`), залишаючи `stdout` чистим для читання JSON у скриптах та пайплайнах.
 - Без прапорців: змінна `LINKEDIN_CLI_FORMAT=json|text`; інакше stdout — термінал → текст, не термінал (pipe, агент, скрипт, тести) → JSON, як і раніше.
 - Помилка: у терміналі (stderr) `Error: <повідомлення>` і рядок `Hint:`, якщо є очевидне виправлення (`PORT_IN_USE`, `SERVICE_UNAVAILABLE` → `linkedin service start`, `HALTED` → `linkedin service resume`, `RATE_LIMIT`, `USAGE` → `linkedin <команда> --help`); поза терміналом — JSON-об'єкт помилки на stderr. Коди виходу не змінюються.
 - У тексті довгі значення скорочуються (`...`), JSON завжди повний.
@@ -105,7 +107,7 @@ linkedin extension install   # бере розширення з ./extension
 ```
 $ linkedin service start && linkedin doctor
 Started
-Service: running (pid 33060, port 47851, version 0.2.6)
+Service: running (pid 33060, port 47851, version 0.2.7)
 Extension: NOT connected
   Expected extension ID: pkgbinmnaaomjnafdfocndamjhaaoffl (pinned). Load it from /Users/you/.linkedin-cli/extension in chrome://extensions, then wait up to 30 s.
 Safety: not halted

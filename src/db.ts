@@ -23,6 +23,7 @@ const MIGRATIONS = [
    );
    CREATE INDEX actions_ts ON actions(counted, ts);
    CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+  `ALTER TABLE actions ADD COLUMN timings TEXT;`,
 ];
 
 export function openDb(file: string) {

@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { compatible, VERSION, type Cfg } from "./config";
@@ -83,7 +84,8 @@ export async function startService(cfg: Cfg) {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   // ---- extension link ----
-  type Pending = { ws: ServerWebSocket<unknown>; resolve: (v: any) => void; reject: (e: Error) => void };
+  const jobEvents = new EventEmitter();
+  type Pending = { ws: ServerWebSocket<unknown>; resolve: (v: any) => void; reject: (e: Error) => void; jobId?: number };
   let ext: ServerWebSocket<unknown> | null = null, extVersion: string | null = null, extId: string | null = null, extOk = false;
   let seq = 0;
   const pending = new Map<number, Pending>();
@@ -91,13 +93,13 @@ export async function startService(cfg: Cfg) {
     for (const [id, p] of pending) if (p.ws === ws) { pending.delete(id); p.reject(new Error(message)); }
   };
 
-  function send(ws: ServerWebSocket<unknown> | null, tool: string, args: object = {}, ms = timeoutFor(tool)): Promise<any> {
+  function send(ws: ServerWebSocket<unknown> | null, tool: string, args: object = {}, ms = timeoutFor(tool), jobId?: number): Promise<any> {
     if (!ws) return Promise.reject(new Error("Extension not connected."));
     const id = ++seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { pending.delete(id); reject(new Error(`${tool} timed out`)); }, ms);
-      pending.set(id, { ws, resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
-      ws.send(JSON.stringify({ id, tool, args }));
+      pending.set(id, { ws, resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); }, jobId });
+      ws.send(JSON.stringify({ id, tool, args, jobId }));
     });
   }
   function assertReady() {
@@ -119,10 +121,35 @@ export async function startService(cfg: Cfg) {
       kick();
       return;
     }
+    if (msg.type === "progress") {
+      const pId = typeof msg.id === "number" ? msg.id : undefined;
+      const pendingItem = pId !== undefined ? pending.get(pId) : undefined;
+      const jobId = pendingItem?.jobId ?? (typeof msg.jobId === "number" ? msg.jobId : runningId);
+      const update = {
+        jobId,
+        step: String(msg.step || ""),
+        percent: typeof msg.percent === "number" ? msg.percent : undefined,
+        message: String(msg.message || ""),
+        at: Date.now(),
+      };
+      jobEvents.emit("job:progress", update);
+      if (jobId) jobEvents.emit(`job:progress:${jobId}`, update);
+      return;
+    }
     const p = typeof msg.id === "number" ? pending.get(msg.id) : undefined;
     if (!p) return;
     pending.delete(msg.id);
-    if (msg.error === undefined) return p.resolve(msg.result);
+    if (msg.error === undefined) {
+      let res = msg.result;
+      if (msg.timings) {
+        if (res && typeof res === "object" && !Array.isArray(res) && !res.timings) {
+          res.timings = msg.timings;
+        } else if (Array.isArray(res)) {
+          (res as any).timings = msg.timings;
+        }
+      }
+      return p.resolve(res);
+    }
     p.reject(Object.assign(new Error(String(msg.error)), msg.code === "HALT" ? { halt: String(msg.reason || msg.error) } : {}));
   }
 
@@ -130,11 +157,19 @@ export async function startService(cfg: Cfg) {
   let working = false, wake: ReturnType<typeof setTimeout> | undefined, stopping = false;
   const waiters = new Map<number, (j: Job) => void>();
   let abortRunning: ((e: Error) => void) | null = null, runningId = 0; // lets `queue cancel` free a stuck read-only job
-  const notify = (j: Job) => { const w = waiters.get(j.id); if (w && FINAL.has(j.state)) { waiters.delete(j.id); w(j); } };
+  const notify = (j: Job) => {
+    if (FINAL.has(j.state)) {
+      jobEvents.emit(`job:completed:${j.id}`, j);
+      jobEvents.emit("job:completed", j);
+    }
+    const w = waiters.get(j.id);
+    if (w && FINAL.has(j.state)) { waiters.delete(j.id); w(j); }
+  };
 
   async function runJob(job: Job) {
     const ws = ext, t0 = Date.now();
     q.start(job.id);
+    jobEvents.emit("job:started", job);
     const lim = limited(job.tool);
     if (lim) {
       const j = q.complete(job.id, { error: `RATE_LIMIT:${JSON.stringify(lim)}`, retryAt: lim.retryAt });
@@ -149,11 +184,11 @@ export async function startService(cfg: Cfg) {
       }
       const aborted = new Promise<never>((_, rej) => { abortRunning = rej; });
       aborted.catch(() => {}); // only observed through the race
-      out = { result: await Promise.race([send(ws, job.tool, job.args), aborted]) };
+      out = { result: await Promise.race([send(ws, job.tool, job.args, timeoutFor(job.tool), job.id), aborted]) };
       if (job.tool === "schedule") {
         try {
           const v = typeof out.result?.verified === "boolean" ? out.result.verified : undefined;
-          if (!(v ?? verifyScheduled(job.args, await send(ws, "listScheduled")))) out.unverified = "not found in scheduled list";
+          if (!(v ?? verifyScheduled(job.args, await send(ws, "listScheduled", {}, timeoutFor("listScheduled"), job.id)))) out.unverified = "not found in scheduled list";
         } catch (e: any) { out.unverified = `verification failed: ${e.message}`; }
       }
     } catch (e: any) {
@@ -170,8 +205,9 @@ export async function startService(cfg: Cfg) {
     if (out.halt) setHalt(out.reason);
     if (isOutward(job.tool)) {
       const counted = BUDGET.has(job.tool) && (j.state === "unverified" || (j.state === "done" && DID_OUTWARD(out.result)));
-      db.query("INSERT INTO actions (ts,job_id,tool,args,state,result,error,duration_ms,counted) VALUES (?,?,?,?,?,?,?,?,?)").run(
-        Date.now(), j.id, j.tool, JSON.stringify(j.args), j.state, out.result === undefined ? null : JSON.stringify(out.result), j.error ?? null, Date.now() - t0, counted ? 1 : 0);
+      const timings = out.result?.timings ?? null;
+      db.query("INSERT INTO actions (ts,job_id,tool,args,state,result,error,duration_ms,counted,timings) VALUES (?,?,?,?,?,?,?,?,?,?)").run(
+        Date.now(), j.id, j.tool, JSON.stringify(j.args), j.state, out.result === undefined ? null : JSON.stringify(out.result), j.error ?? null, Date.now() - t0, counted ? 1 : 0, timings ? JSON.stringify(timings) : null);
     }
     notify(j);
   }
@@ -185,7 +221,7 @@ export async function startService(cfg: Cfg) {
         if (!job) break;
         await runJob(job);
       }
-    } finally { working = false; }
+    } finally { working = false; jobEvents.emit("worker:idle"); }
     clearTimeout(wake);
     const at = q.wakeAt();
     if (at && ext && !halted && !stopping) wake = setTimeout(kick, Math.min(Math.max(at - Date.now(), 200), 2 ** 31 - 1));
@@ -202,11 +238,24 @@ export async function startService(cfg: Cfg) {
     return new CliError("EXTENSION_ERROR", e, { jobId: j.id });
   }
 
-  function runSync(tool: string, args: object, key?: string) {
+  function runSync(tool: string, args: object, key?: string, onProgress?: (p: any) => void) {
     const job = q.enqueue({ tool, args, priority: 1, key });
     return new Promise<any>((resolve, reject) => {
-      const settle = (j: Job) => (j.state === "done" ? resolve(j.result) : reject(jobError(j)));
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      const settle = (j: Job) => {
+        if (watchdog) clearTimeout(watchdog);
+        if (onProgress) jobEvents.off(`job:progress:${job.id}`, onProgress);
+        j.state === "done" ? resolve(j.result) : reject(jobError(j));
+      };
       if (FINAL.has(job.state)) return settle(job); // deduped onto an already finished job
+      if (onProgress) jobEvents.on(`job:progress:${job.id}`, onProgress);
+      watchdog = setTimeout(() => {
+        waiters.delete(job.id);
+        jobEvents.off(`job:completed:${job.id}`, settle);
+        if (onProgress) jobEvents.off(`job:progress:${job.id}`, onProgress);
+        reject(new CliError("EXTENSION_ERROR", `${tool} timed out`));
+      }, timeoutFor(tool) + 30000);
+      jobEvents.once(`job:completed:${job.id}`, settle);
       waiters.set(job.id, settle);
       kick();
     });
@@ -292,8 +341,40 @@ export async function startService(cfg: Cfg) {
       if (origin(req)) return new Response("forbidden", { status: 403 }); // a web page, never the CLI
       const given = Buffer.from((req.headers.get("authorization") ?? "").replace(/^Bearer /, ""));
       if (given.length !== token.length || !timingSafeEqual(given, token)) return new Response("unauthorized", { status: 401 });
+      let parsedReq: any;
+      try { parsedReq = await req.json(); } catch { return new Response("bad request", { status: 400 }); }
+      const { method, params } = parsedReq ?? {};
+      if (req.headers.get("x-stream-progress") === "1" && method === "call") {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          async start(controller) {
+            const sendLine = (obj: any) => {
+              try { controller.enqueue(enc.encode(JSON.stringify(obj) + "\n")); } catch {}
+            };
+            try {
+              const args = checkAction(params.tool, params.args);
+              if (needsConfirm(params.tool) && !params.confirm) {
+                sendLine({ ok: true, result: preview(params.tool, args) });
+                return;
+              }
+              assertNotHalted();
+              assertReady();
+              const lim = limited(params.tool);
+              if (lim) fail("RATE_LIMIT", lim.message, { retryAt: lim.retryAt });
+              const onProg = (p: any) => sendLine({ type: "progress", ...p });
+              const res = await runSync(params.tool, args, params.tool === "likeComment" ? `like:${args.commentId}` : params.key, onProg);
+              sendLine({ ok: true, result: res });
+            } catch (e: any) {
+              const err = e instanceof CliError ? e : new CliError("INTERNAL", String(e?.message ?? e));
+              sendLine({ ok: false, ...err.toJSON() });
+            } finally {
+              try { controller.close(); } catch {}
+            }
+          }
+        });
+        return new Response(stream, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-cache", [OWN_HEADER]: VERSION } });
+      }
       try {
-        const { method, params } = (await req.json()) as any;
         const fn = Object.hasOwn(rpcs, method) ? rpcs[method] : undefined;
         if (!fn) fail("USAGE", `Unknown method ${method}`);
         return Response.json({ ok: true, result: await fn!(params ?? {}) });
@@ -343,7 +424,12 @@ export async function startService(cfg: Cfg) {
     for (const p of pending.values()) p.reject(new Error("Service stopped while the action was running"));
     await server.stop(true);
     // wait for the in-flight job to be recorded before closing the db
-    for (let i = 0; i < 50 && working; i++) await sleep(20);
+    if (working) {
+      await new Promise<void>((r) => {
+        const timer = setTimeout(r, 1000);
+        jobEvents.once("worker:idle", () => { clearTimeout(timer); r(); });
+      });
+    }
     db.close();
     for (const f of [pidFile, portFile]) try { unlinkSync(f); } catch { /* already gone */ }
     stopResolve();

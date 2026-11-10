@@ -11,9 +11,23 @@ export type Format = "json" | "text";
 // value; for those, force text with LINKEDIN_CLI_FORMAT=text (or just run it in a terminal).
 export function globalFlags(args: string[]) {
   const own = !!(args[0] && args[1] && resolve(args[0], args[1])?.def.opts?.text);
-  let json = false, text = false;
-  const rest = args.filter((a) => (a === "--json" ? !(json = true) : a === "--text" && !own ? !(text = true) : true));
-  return { json, text, rest };
+  let json = false, text = false, verbose = false;
+  const rest = args.filter((a) => (a === "--json" ? !(json = true) : a === "--text" && !own ? !(text = true) : a === "--verbose" || a === "-v" ? !(verbose = true) : true));
+  return { json, text, rest, ...(verbose ? { verbose: true } : {}) };
+}
+
+export function formatTimings(timings: Record<string, number>): string[] {
+  const entries = Object.entries(timings);
+  if (!entries.length) return [];
+  const out = ["Benchmarks / Timings:"];
+  let total = 0;
+  for (const [k, v] of entries) {
+    const label = k.replace(/_ms$/, "");
+    out.push(`  • ${label}: ${v}ms`);
+    total += typeof v === "number" ? v : 0;
+  }
+  out.push(`  • total: ${total}ms`);
+  return out;
 }
 
 export function chooseFormat(flags: { json?: boolean; text?: boolean }, env: Record<string, string | undefined>, isTTY: boolean): Format {

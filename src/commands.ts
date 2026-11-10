@@ -49,13 +49,23 @@ export const DEFS: Record<string, Def> = {
   "post list": {
     tool: "listMyPosts", d: "List your recent posts, or posts you liked/reacted to.", fx: "read",
     out: "Array of { url, author, time, text, reactions, comments }.", ex: [`${L} post list --limit 5`, `${L} post list --feed reactions`],
-    opts: { limit: N(1, 50, "How many posts to return.", 10), feed: E('"all" = your own posts, "reactions" = posts you reacted to.', "all", "all", "reactions") },
+    opts: {
+      limit: N(1, 50, "How many posts to return.", 10),
+      feed: E('"all" = your own posts, "reactions" = posts you reacted to.', "all", "all", "reactions"),
+      "exclude-hiring": B("Exclude hiring / vacancy posts.", false),
+    },
   },
   "post search": {
     tool: "searchPosts", d: "Search LinkedIn posts, e.g. hiring posts.", fx: "read",
-    out: "Array of { author, profile, time, text, reactions, comments, url }; url is null in search results, contact the author via profile.",
+    out: "Array of { author, profile, time, text, reactions, comments, url }; url is resolved when available, or null.",
     ex: [`${L} post search --keywords "hiring react tech lead"`, `${L} post search --keywords "шукаємо frontend" --date-posted past-week --limit 20`],
-    opts: { keywords: S('Search text, e.g. "hiring react tech lead".'), "date-posted": E("Only posts from this period.", undefined, "past-24h", "past-week", "past-month"), limit: N(1, 50, "How many posts to return.", 10) }, req: ["keywords"],
+    opts: {
+      keywords: S('Search text, e.g. "hiring react tech lead".'),
+      "date-posted": E("Only posts from this period.", undefined, "past-24h", "past-week", "past-month"),
+      limit: N(1, 50, "How many posts to return.", 10),
+      "exclude-hiring": B("Exclude hiring / vacancy posts.", false),
+    },
+    req: ["keywords"],
   },
   "people search": {
     tool: "searchPeople", d: "Search LinkedIn people (one page of ~10 cards).", fx: "read", notes: "Give at least one of --keywords, --title, --company.",

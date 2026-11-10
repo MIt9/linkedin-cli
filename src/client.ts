@@ -30,8 +30,10 @@ export async function probe(port: number, dir?: string): Promise<"free" | "ours"
   } catch (e: any) { return e?.code === "ConnectionRefused" ? "free" : "foreign"; }
 }
 
+export type ProgressCallback = (p: { step: string; percent?: number; message: string; at?: number }) => void;
+
 // Talks to the local service over HTTP with the per-install token. No timeout: outward actions can take minutes.
-export async function rpc(method: string, params: object = {}, cfg: Cfg = loadCfg()): Promise<any> {
+export async function rpc(method: string, params: object = {}, cfg: Cfg = loadCfg(), onProgress?: ProgressCallback): Promise<any> {
   let token: string;
   try { token = readFileSync(join(cfg.dir, "token"), "utf8").trim(); } catch {
     throw new CliError("SERVICE_UNAVAILABLE", "Service is not running (no token). Start it with `linkedin service start`.");
@@ -40,18 +42,56 @@ export async function rpc(method: string, params: object = {}, cfg: Cfg = loadCf
   if (who === "free") throw new CliError("SERVICE_UNAVAILABLE", `Service is not reachable on 127.0.0.1:${cfg.port}. Start it with \`linkedin service start\`.`);
   if (who === "foreign") throw portInUse(cfg.port);
   let res: Response;
+  const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+  if (onProgress) headers["x-stream-progress"] = "1";
   try {
     res = await fetch(`http://127.0.0.1:${cfg.port}/rpc`, {
-      method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ method, params }), timeout: false,
+      method: "POST", headers, body: JSON.stringify({ method, params }), timeout: false,
     } as RequestInit);
   } catch {
     throw new CliError("SERVICE_UNAVAILABLE", `Service is not reachable on 127.0.0.1:${cfg.port}. Start it with \`linkedin service start\`.`);
   }
   if (!res.headers.has(OWN_HEADER) && !legacyPid(cfg.dir, cfg.port)) throw portInUse(cfg.port);
   if (res.status === 401 || res.status === 403) throw new CliError("UNAUTHORIZED", "Service rejected the token (another install on this port?).");
+  if (onProgress && res.headers.get("content-type")?.includes("application/x-ndjson") && res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalBody: any = null;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed.type === "progress") {
+            onProgress(parsed);
+          } else if (parsed.ok !== undefined) {
+            finalBody = parsed;
+          }
+        } catch {}
+      }
+      if (done) break;
+    }
+    if (buffer.trim()) {
+      try {
+        const parsed = JSON.parse(buffer);
+        if (parsed.ok !== undefined) finalBody = parsed;
+      } catch {}
+    }
+    if (finalBody) {
+      if (finalBody.ok) return finalBody.result;
+      const { code = "INTERNAL", message = "Unknown error", ...extra } = finalBody.error ?? {};
+      throw new CliError(code, message, extra);
+    }
+    throw new CliError("SERVICE_UNAVAILABLE", "Service connection closed prematurely without a result.");
+  }
   const body: any = await res.json();
   if (body.ok) return body.result;
-  const { code, message, ...extra } = body.error;
+  const { code = "INTERNAL", message = "Unknown error", ...extra } = body.error ?? {};
   throw new CliError(code, message, extra);
 }
 

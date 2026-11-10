@@ -1,6 +1,6 @@
 {
   "name": "linkedin-cli",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "private": true,
   "type": "module",
   "bin": { "linkedin": "./src/cli.ts" },

@@ -46,17 +46,32 @@ async function connect() {
       return;
     }
     if (blocked) return sock.send(JSON.stringify({ id: msg.id, error: 'version_mismatch' }));
+    currentAction = {
+      id: msg.id,
+      jobId: typeof msg.jobId === 'number' ? msg.jobId : (typeof msg.id === 'number' ? msg.id : undefined),
+      tool: msg.tool,
+      timings: {},
+    };
     const logId = await logStart(msg.tool, msg.args || {});
     try {
       const handler = handlers[msg.tool];
       if (!handler) throw new Error(`Unknown tool: ${msg.tool}`);
       const result = await handler(msg.args || {});
+      const timings = { ...currentAction.timings };
+      if (result && typeof result === 'object' && !Array.isArray(result) && !result.timings) {
+        result.timings = timings;
+      }
       await logEnd(logId, { status: 'ok', result: summarizeResult(result) });
-      sock.send(JSON.stringify({ id: msg.id, result }));
+      sock.send(JSON.stringify({ id: msg.id, result, timings }));
     } catch (e) {
       const reply = errorReply(msg.id, e);
+      if (currentAction?.timings && Object.keys(currentAction.timings).length) {
+        reply.timings = { ...currentAction.timings };
+      }
       await logEnd(logId, { status: 'error', error: reply.error });
       sock.send(JSON.stringify(reply));
+    } finally {
+      currentAction = null;
     }
   };
   sock.onclose = () => {
@@ -133,6 +148,30 @@ function logEnd(id, patch) {
 
 // A service worker restart kills in-flight work.
 mutateHistory((h) => h.map((e) => (e.status === 'running' ? { ...e, status: 'error', error: 'Interrupted (extension restarted)' } : e)));
+
+// ---------- Progress and Benchmarks ----------
+
+let currentAction = null; // { id, jobId, tool, timings: {} }
+
+function reportProgress(step, percent, message) {
+  if (!currentAction || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const id = currentAction.jobId ?? currentAction.id;
+  try {
+    ws.send(JSON.stringify(progressMsg(id, step, percent, message)));
+  } catch {}
+}
+
+async function runStep(name, message, percent, fn) {
+  if (message) reportProgress(name, percent, message);
+  const t0 = Date.now();
+  try {
+    return await fn();
+  } finally {
+    if (currentAction) {
+      currentAction.timings[`${name}_ms`] = Date.now() - t0;
+    }
+  }
+}
 
 // ---------- CDP helpers ----------
 
@@ -531,19 +570,88 @@ function pageFind(spec) {
 
   // Activity feed cards: { posts: true } -> [{ url, text, time, reactions, comments }]
   if (spec.posts) {
-    // English posts have no translatable-commentary id; React props keep the urn in stateKey values
-    // like "reactionsCount-urn:li:ugcPost:N". Works because we evaluate in the page world via CDP.
-    // ponytail: depends on React internals; replace if LinkedIn exposes the urn in the DOM again.
-    const fiberUrn = (card) => {
-      for (const el of card.querySelectorAll('span, a')) {
-        const k = Object.keys(el).find((x) => x.startsWith('__reactFiber'));
-        for (let f = k && el[k], i = 0; f && i < 4; f = f.child, i++) {
-          const m = String(f.pendingProps?.stateKey || '').match(/urn:li:(?:activity|share|ugcPost):\d+/);
-          if (m) return m[0];
+    const urnRe = /urn:li:(?:activity|share|ugcPost):\d+/;
+    const matchUrn = (str) => {
+      const m = String(str || '').match(urnRe);
+      return m ? m[0] : null;
+    };
+
+    const domUrn = (card) => {
+      for (const attr of ['data-urn', 'data-id', 'data-entity-urn', 'data-activity-urn']) {
+        const u = matchUrn(card.getAttribute?.(attr));
+        if (u) return u;
+      }
+      const withUrn = card.querySelectorAll('[data-urn], [data-id], [data-entity-urn], [data-activity-urn]');
+      for (const el of withUrn) {
+        for (const attr of ['data-urn', 'data-id', 'data-entity-urn', 'data-activity-urn']) {
+          const u = matchUrn(el.getAttribute?.(attr));
+          if (u) return u;
+        }
+      }
+      for (const a of card.querySelectorAll('a')) {
+        const href = a.href || '';
+        const u = matchUrn(href);
+        if (u) return u;
+        const act = href.match(/activity[ -](\d{16,22})/);
+        if (act) return `urn:li:activity:${act[1]}`;
+        const upd = href.match(/\/feed\/update\/([^/?#]+)/);
+        if (upd && /^urn:li:/.test(upd[1])) return upd[1];
+      }
+      for (const el of card.querySelectorAll('[id*="translatable-commentary"], [id*="commentary"]')) {
+        const tr = el.id || '';
+        const sh = tr.match(/shareId=(\d+)/)?.[1];
+        if (sh) return `urn:li:share:${sh}`;
+        const ugc = tr.match(/userGeneratedContentId=(\d+)/)?.[1];
+        if (ugc) return `urn:li:ugcPost:${ugc}`;
+        const act = tr.match(/activityId=(\d+)/)?.[1];
+        if (act) return `urn:li:activity:${act[1]}`;
+      }
+      return null;
+    };
+
+    const fiberUrn = (card, b) => {
+      const checkProps = (props, depth = 0) => {
+        if (!props || typeof props !== 'object' || depth > 2) return null;
+        for (const k in props) {
+          const val = props[k];
+          if (typeof val === 'string') {
+            const u = matchUrn(val);
+            if (u) return u;
+            const act = val.match(/activity[ -](\d{16,22})/);
+            if (act) return `urn:li:activity:${act[1]}`;
+          } else if (val && typeof val === 'object') {
+            const u = checkProps(val, depth + 1);
+            if (u) return u;
+          }
+        }
+        return null;
+      };
+
+      const checkFiber = (f) => {
+        if (!f) return null;
+        return checkProps(f.memoizedProps) || checkProps(f.pendingProps) || (f.memoizedState && checkProps(f.memoizedState));
+      };
+
+      const targets = [b, card, ...card.querySelectorAll('button, a, span, div')];
+      for (const el of targets) {
+        if (!el) continue;
+        const k = Object.keys(el).find((x) => x.startsWith('__reactFiber') || x.startsWith('__reactInternalInstance'));
+        const rootFiber = k && el[k];
+        if (!rootFiber) continue;
+
+        for (let f = rootFiber, i = 0; f && i < 15; f = f.return, i++) {
+          const u = checkFiber(f);
+          if (u) return u;
+        }
+
+        for (let f = rootFiber, i = 0; f && i < 5; f = f.child, i++) {
+          const u = checkFiber(f);
+          if (u) return u;
         }
       }
       return null;
     };
+
     const main = document.querySelector('main') || document.body;
     const ctl = all.filter((el) => main.contains(el) && /^Open control menu for post/.test(el.getAttribute('aria-label') || ''));
     const count = (el) => ctl.filter((c) => el.contains(c)).length;
@@ -551,25 +659,26 @@ function pageFind(spec) {
     return ctl.map((b) => {
       let card = b;
       while (card.parentElement && card.parentElement !== main && count(card.parentElement) === 1) card = card.parentElement;
-      // Reactions feed has no activity links; the post id sits in the translatable-commentary id.
-      const tr = card.querySelector('[id^="translatable-commentary"]')?.id || '';
-      const urn = [...card.querySelectorAll('a')].map((a) => a.href.match(/urn:li:activity:\d+/)?.[0]).find(Boolean)
-        || tr.match(/shareId=(\d+)/)?.[1]?.replace(/^/, 'urn:li:share:')
-        || tr.match(/userGeneratedContentId=(\d+)/)?.[1]?.replace(/^/, 'urn:li:ugcPost:')
-        || fiberUrn(card);
-      // Content search cards carry no post id at all: url stays null, dedupe by text.
-      const key = urn || textBox(card).slice(0, 200);
+      const urn = domUrn(card) || fiberUrn(card, b);
+      const text = textBox(card).slice(0, 1500);
+      if (spec.excludeHiring) {
+        const isHiring = /#hiring\b|we(?:'re| are) hiring|hiring for/i.test(text)
+          || Boolean(card.querySelector('[data-test-app-aware-link*="/jobs/"], [aria-label*="hiring" i]'));
+        if (isHiring) return null;
+      }
+      const key = urn || text.slice(0, 200);
       if (!key || seen.has(key)) return null;
       seen.add(key);
       const num = (re) => Number(([...card.querySelectorAll('button')].find((x) => re.test(x.getAttribute('aria-label') || ''))
         ?.innerText.replace(/\D/g, '')) || 0);
-      const link = [...card.querySelectorAll('a')].find(profilePath);
+      const links = [...card.querySelectorAll('a')];
+      const link = (spec.me ? links.find((a) => profilePath(a) && profilePath(a) !== spec.me) : null) || links.find(profilePath);
       return {
         url: urn ? `https://www.linkedin.com/feed/update/${urn}/` : null,
         author: (b.getAttribute('aria-label') || '').replace(/^Open control menu for post by /, ''),
         profile: link ? profilePath(link) : null,
         time: timeOf(card),
-        text: textBox(card).slice(0, 1500),
+        text,
         reactions: num(/^Reaction button state/),
         comments: num(/^Comment$/),
       };
@@ -707,16 +816,22 @@ function pageFind(spec) {
     }));
   }
 
-  let matches;
+  let matches = [];
   if (spec.scheduledMenu) {
     const items = scheduledItems().filter((a) => whenOf(a) === spec.scheduledMenu);
     if (items.length > 1) return { error: `${items.length} scheduled posts at "${spec.scheduledMenu}"` };
     matches = items
-      .map((a) => [...a.querySelectorAll('[role=button],button')].find((b) => b.querySelector('svg#overflow-web-ios-small')))
+      .map((a) => [...a.querySelectorAll('[role=button],button')].find((b) => {
+        if (!visible(b)) return false;
+        const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+        if (/control|options|more|menu|action/i.test(aria)) return true;
+        if (b.querySelector('svg#overflow-web-ios-small, [data-test-icon*="overflow"], svg')) return true;
+        return /^[…\.]+$/.test((b.innerText || '').trim());
+      }))
       .filter(Boolean);
   } else
   if (spec.editor) {
-    matches = all.filter((el) => visible(el) && isEditor(el));
+    matches = all.filter((el) => visible(el) && isEditor(el) && !el.closest('.msg-overlay-container, .msg-overlay-list-bubble, .msg-form'));
   } else if (spec.input) {
     matches = all
       .filter((el) => el.tagName === 'LABEL' && el.innerText.replace('*', '').trim() === spec.input)
@@ -730,6 +845,36 @@ function pageFind(spec) {
         return null;
       })
       .filter((el) => el && visible(el));
+  } else if (spec.scheduleClock) {
+    // Button to open schedule post dialog (clock next to Post, NOT "View scheduled" count link)
+    const sel = 'button[aria-label*="Schedule" i]:not([aria-label*="View scheduled" i]), [data-test-icon*="clock"], svg#clock-medium';
+    const hit = all.filter((el) => el.matches && el.matches(sel))
+      .map((el) => el.closest('button,a,[role=button]'))
+      .find((el) => el && visible(el) && !/view scheduled/i.test(el.getAttribute('aria-label') || ''));
+    if (hit) {
+      matches = [hit];
+    } else {
+      const postBtn = all.find((el) => el.tagName === 'BUTTON' && visible(el) && /^(Post|Schedule)$/i.test((el.innerText || '').trim()));
+      if (postBtn && postBtn.parentElement) {
+        let bar = postBtn.parentElement;
+        while (bar && bar.querySelectorAll('button, a').length < 3 && bar.parentElement) bar = bar.parentElement;
+        const candidates = [...bar.querySelectorAll('button, a')].filter((el) => el !== postBtn && visible(el) && !/view scheduled/i.test(el.getAttribute('aria-label') || ''));
+        const clock = candidates.find((el) => {
+          const aria = el.getAttribute('aria-label') || '';
+          return /schedule post|schedule for later|clock/i.test(aria) || el.querySelector('svg#clock-medium, [data-test-icon*="clock"]');
+        }) || candidates.at(-1);
+        if (clock) matches = [clock];
+      }
+    }
+  } else if (spec.viewScheduled) {
+    const sel = 'a[aria-label*="View scheduled" i], button[aria-label*="View scheduled" i], .share-actions__scheduled-post-btn';
+    const hit = all.filter((el) => el.matches && el.matches(sel)).map((el) => el.closest('button,a,[role=button]')).find((el) => el && visible(el));
+    if (hit) {
+      matches = [hit];
+    } else {
+      const link = all.find((el) => visible(el) && el.tagName === 'A' && /^\d+$/.test((el.innerText || '').trim()));
+      if (link) matches = [link];
+    }
   } else if (spec.selector) {
     matches = all
       .filter((el) => el.matches(spec.selector))
@@ -744,7 +889,7 @@ function pageFind(spec) {
       return labels.some((l) => (spec.exact ? n === l : n.includes(l)));
     });
   }
-  const el = spec.first ? matches[0] : matches.at(-1); // dialogs render last in the DOM
+  const el = spec.first ? matches[0] : (matches.length ? matches[matches.length - 1] : null); // dialogs render last in the DOM
   if (!el) return null;
   el.scrollIntoView({ block: 'center', inline: 'center' });
   const r = el.getBoundingClientRect();
@@ -768,22 +913,132 @@ async function find(target, spec) {
 }
 
 async function waitFor(target, spec, timeout, { enabled = false } = {}) {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) {
-    const hit = await find(target, spec);
-    if (hit && !(enabled && hit.disabled)) return hit;
-    await sleep(500);
-  }
+  // 1. Fast path: check if element is already present
+  const immediate = await find(target, spec);
+  if (immediate && !(enabled && immediate.disabled)) return immediate;
+
+  // 2. Event-driven: MutationObserver in page context with strict watchdog timeout
+  const expression = `(() => {
+    return new Promise((resolve) => {
+      const spec = ${JSON.stringify(spec)};
+      const enabled = ${enabled ? 'true' : 'false'};
+      const pageFind = ${pageFind.toString()};
+      let obs = null;
+
+      const timer = setTimeout(() => {
+        if (obs) obs.disconnect();
+        resolve(null);
+      }, ${Math.max(100, timeout)});
+
+      const check = () => {
+        try {
+          const res = pageFind(spec);
+          if (res && !(enabled && res.disabled)) {
+            clearTimeout(timer);
+            if (obs) obs.disconnect();
+            resolve(res);
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      if (check()) return;
+
+      const root = document.body || document.documentElement;
+      if (!root) {
+        clearTimeout(timer);
+        resolve(null);
+        return;
+      }
+
+      obs = new MutationObserver(() => {
+        check();
+      });
+      obs.observe(root, { childList: true, subtree: true, attributes: true });
+    });
+  })()`;
+
+  try {
+    const { result, exceptionDetails } = await cdp(target, 'Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (!exceptionDetails && result?.value) {
+      return result.value;
+    }
+  } catch {}
+
+  // 3. Fallback watchdog check
+  const fallback = await find(target, spec);
+  if (fallback && !(enabled && fallback.disabled)) return fallback;
+
   await assertSafe(target); // a missing element is often a security check page; report that instead
   throw new Error(`Element not found: ${JSON.stringify(spec)}`);
 }
 
 async function waitGone(target, spec, timeout) {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) {
-    if (!(await find(target, spec))) return;
-    await sleep(500);
-  }
+  // 1. Fast path: already gone
+  if (!(await find(target, spec))) return;
+
+  // 2. Event-driven: MutationObserver in page context until element disappears
+  const expression = `(() => {
+    return new Promise((resolve) => {
+      const spec = ${JSON.stringify(spec)};
+      const pageFind = ${pageFind.toString()};
+      let obs = null;
+
+      const timer = setTimeout(() => {
+        if (obs) obs.disconnect();
+        resolve(false);
+      }, ${Math.max(100, timeout)});
+
+      const check = () => {
+        try {
+          const res = pageFind(spec);
+          if (!res) {
+            clearTimeout(timer);
+            if (obs) obs.disconnect();
+            resolve(true);
+            return true;
+          }
+        } catch (_) {
+          clearTimeout(timer);
+          if (obs) obs.disconnect();
+          resolve(true);
+          return true;
+        }
+        return false;
+      };
+
+      if (check()) return;
+
+      const root = document.body || document.documentElement;
+      if (!root) {
+        clearTimeout(timer);
+        resolve(true);
+        return;
+      }
+
+      obs = new MutationObserver(() => {
+        check();
+      });
+      obs.observe(root, { childList: true, subtree: true, attributes: true });
+    });
+  })()`;
+
+  try {
+    const { result, exceptionDetails } = await cdp(target, 'Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (!exceptionDetails && result?.value === true) return;
+  } catch {}
+
+  // 3. Final watchdog check
+  if (!(await find(target, spec))) return;
   throw new Error(`Element still visible: ${JSON.stringify(spec)}`);
 }
 
@@ -843,15 +1098,17 @@ async function typeText(target, text, { shiftNewlines = false } = {}) {
 // One keystroke per character with human-ish rhythm.
 // ponytail: ~75 ms/char, so 3000 chars ≈ 4-5 min; server timeout is 20 min.
 async function typeChar(target, ch) {
-  if (ch.length > 1) {
-    // Emoji / astral chars: no single key produces them, insert like an emoji picker would.
+  if (ch.length > 1 || !/^[a-zA-Z0-9 `~!@#$%^&*()_+\-=\[\]{};':",.<>\/?\\|]$/.test(ch)) {
+    // Non-ASCII (Cyrillic, Ukrainian 'і'/'ї'/'є'/'ґ', emoji, accents):
+    // Standard US physical key layout does not produce them via keyDown.
+    // Use Input.insertText which always inserts the exact glyph into ProseMirror/DOM.
     await cdp(target, 'Input.insertText', { text: ch });
   } else {
     await cdp(target, 'Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch, unmodifiedText: ch });
     await cdp(target, 'Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
   }
-  await sleep(rand(30, 120));
-  if (/[\s.,!?]/.test(ch) && Math.random() < 0.15) await sleep(rand(200, 600)); // occasional thinking pause
+  await sleep(rand(10, 30));
+  if (/[\s.,!?]/.test(ch) && Math.random() < 0.15) await sleep(rand(40, 100)); // occasional thinking pause
 }
 
 async function fillInput(target, spec, value) {
@@ -877,7 +1134,7 @@ function linkedinDateTime(at) {
 
 async function setSchedule(target, at) {
   const { date, time } = linkedinDateTime(at);
-  await click(target, await waitFor(target, { selector: 'svg#clock-medium' }, 10000));
+  await click(target, await waitFor(target, { scheduleClock: true }, 15000));
   await fillInput(target, { input: 'Date' }, date);
   await fillInput(target, { input: 'Time' }, time);
   await click(target, await waitFor(target, { label: 'Confirm', exact: true }, 10000, { enabled: true }));
@@ -886,12 +1143,26 @@ async function setSchedule(target, at) {
 }
 
 async function waitTabLoaded(tabId, timeout = 60000) {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) {
-    if ((await chrome.tabs.get(tabId)).status === 'complete') return;
-    await sleep(300);
-  }
-  throw new Error('Tab load timeout');
+  const initial = await chrome.tabs.get(tabId).catch(() => null);
+  if (initial?.status === 'complete') return;
+  return new Promise((resolve, reject) => {
+    let timer;
+    const onUpdated = (tid, changeInfo) => {
+      if (tid === tabId && changeInfo.status === 'complete') {
+        cleanup();
+        resolve();
+      }
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Tab load timeout'));
+    }, timeout);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  });
 }
 
 // ---------- Tabs ----------
@@ -958,7 +1229,7 @@ chrome.runtime.onInstalled.addListener(forgetBotWindow);
 async function botTab(url) {
   // Only reuse group tabs inside the bot window; older groups may sit in the user's window.
   const { cli_botWindowId: botWindowId } = await chrome.storage.local.get('cli_botWindowId');
-  const tab = (await selectedTab()) || (await groupTabs()).find((t) => t.windowId === botWindowId);
+  const tab = (await selectedTab()) || (await groupTabs()).find((t) => t.windowId === botWindowId && isLinkedin(t.url));
   if (tab) {
     await chrome.tabs.update(tab.id, { active: true }); // active in its own window so it renders; window focus untouched
     await loadUrl(tab.id, url);
@@ -972,17 +1243,18 @@ async function botTab(url) {
 
 async function linkedinTab() {
   const sel = await selectedTab();
-  if (sel) return attach(sel.id);
+  if (sel && isLinkedin(sel.url)) return attach(sel.id);
   // Prefer tabs inside the dedicated bot window so we don't touch the user's windows.
   const { cli_botWindowId: botWindowId } = await chrome.storage.local.get('cli_botWindowId');
   if (botWindowId != null) {
-    const botTabs = await chrome.tabs.query({ url: 'https://*.linkedin.com/*', windowId: botWindowId });
+    const botTabs = (await chrome.tabs.query({ url: 'https://*.linkedin.com/*', windowId: botWindowId })).filter((t) => isLinkedin(t.url));
     if (botTabs.length) return attach((botTabs.find((t) => t.active) || botTabs[0]).id);
   }
   // Fall back: active LinkedIn tab in the last-focused window, then any LinkedIn tab.
   const [tab] = (await chrome.tabs.query({ url: 'https://*.linkedin.com/*', active: true, lastFocusedWindow: true }))
-    .concat(await chrome.tabs.query({ url: 'https://*.linkedin.com/*', active: true }));
-  const any = tab || (await chrome.tabs.query({ url: 'https://*.linkedin.com/*' }))[0];
+    .concat(await chrome.tabs.query({ url: 'https://*.linkedin.com/*', active: true }))
+    .filter((t) => isLinkedin(t.url));
+  const any = tab || (await chrome.tabs.query({ url: 'https://*.linkedin.com/*' })).find((t) => isLinkedin(t.url));
   if (!any) throw new Error('No LinkedIn tab open');
   return attach(any.id);
 }
@@ -994,13 +1266,13 @@ async function attachMedia(target, files) {
   await cdp(target, 'DOM.enable');
   await cdp(target, 'Page.setInterceptFileChooserDialog', { enabled: true });
   try {
-    let chooser = nextEvent(target, 'Page.fileChooserOpened', 5000);
+    let chooser = nextEvent(target, 'Page.fileChooserOpened', 15000);
     await click(target, await waitFor(target, { label: ['Media', 'Add media', 'Add a photo', 'Add a video'] }, 15000));
     let opened = await chooser.catch(() => null);
     if (!opened) {
       // Some composer versions open a media dialog first.
-      chooser = nextEvent(target, 'Page.fileChooserOpened', 10000);
-      await click(target, await waitFor(target, { label: ['Upload from computer', 'Select files to begin'] }, 10000));
+      chooser = nextEvent(target, 'Page.fileChooserOpened', 15000);
+      await click(target, await waitFor(target, { label: ['Upload from computer', 'Select files to begin'] }, 15000));
       opened = await chooser;
     }
     await cdp(target, 'DOM.setFileInputFiles', { files, backendNodeId: opened.backendNodeId });
@@ -1009,6 +1281,8 @@ async function attachMedia(target, files) {
   }
   // Media editor step: "Next"/"Done" becomes enabled once upload finishes (video can take minutes).
   await click(target, await waitFor(target, { label: ['Next', 'Done'], exact: true }, 5 * 60000, { enabled: true }));
+  await waitGone(target, { label: ['Alternative text', 'Tag'], exact: false }, 15000).catch(() => {});
+  await sleep(1500);
 }
 
 // Opens url in a bot tab (see botTab) and runs fn there. The tab stays open either way.
@@ -1026,7 +1300,9 @@ async function inTab(url, fn) {
 
 function inComposer(fn) {
   return inTab(FEED_URL, async (target) => {
-    await click(target, await waitFor(target, { label: 'Start a post' }, 30000));
+    await runStep('composer_open', 'Opening post composer...', 10, async () => {
+      await click(target, await waitFor(target, { label: 'Start a post' }, 30000));
+    });
     return fn(target);
   });
 }
@@ -1036,54 +1312,92 @@ const normText = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 function publish({ text, media = [], at }) {
   return inComposer(async (target) => {
     await click(target, await waitFor(target, { editor: true }, 30000));
-    if (media.length) await attachMedia(target, media);
-    await click(target, await waitFor(target, { editor: true }, 30000));
-    await typeText(target, text);
-    if (at) await setSchedule(target, at);
-    // Scheduling must end on the "Schedule" button: a "Post" button here means the date did not stick and would publish now.
-    const postBtn = await waitFor(target, { label: at ? 'Schedule' : 'Post', exact: true }, 5 * 60000, { enabled: true });
-    await jitter(800, 1600);
-    await click(target, postBtn);
-    await waitGone(target, { editor: true }, 60000);
-    if (!at) return { ok: true, postedAt: new Date().toISOString() };
-    // Confirm the post landed: re-read the scheduled list in this same tab (read-only, never Post/Schedule).
-    const want = normText(text).slice(0, 60);
-    let verified = false;
-    await sleep(3000);
-    for (const end = Date.now() + 30000; !verified && Date.now() < end; await sleep(3000)) {
-      try {
-        await click(target, await waitFor(target, { label: 'Start a post' }, 30000));
-        await openScheduled(target);
-        verified = (await find(target, { scheduled: true })).some((e) => normText(e?.text).startsWith(want));
-        await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000)).catch(() => {});
-      } catch { /* retry until deadline */ }
+    if (media.length) {
+      await runStep('upload', `Uploading ${media.length} media file${media.length > 1 ? 's' : ''}...`, 25, () => attachMedia(target, media));
+    } else if (currentAction) {
+      currentAction.timings.upload_ms = 0;
     }
-    return { ok: true, scheduledFor: new Date(at).toISOString(), verified };
+    await runStep('typing', 'Typing post text...', at ? 45 : 70, async () => {
+      await click(target, await waitFor(target, { editor: true }, 30000));
+      await cdp(target, 'Runtime.evaluate', {
+        expression: `(() => {
+          const el = document.querySelector('div[contenteditable="true"][role="textbox"], .editor-content [contenteditable="true"]');
+          if (el) { el.focus(); return true; }
+          return false;
+        })()`
+      });
+      await sleep(300);
+      await typeText(target, text);
+      const checkTyped = await cdp(target, 'Runtime.evaluate', {
+        expression: `(() => {
+          const el = document.querySelector('div[contenteditable="true"][role="textbox"], .editor-content [contenteditable="true"]');
+          return el ? (el.innerText || el.textContent || '').trim().length : 0;
+        })()`,
+        returnByValue: true
+      });
+      const len = checkTyped?.result?.value ?? 0;
+      if (text && len < Math.min(text.length * 0.3, 20)) {
+        throw new Error(`Failed to type post text into editor (only ${len} chars found)`);
+      }
+    });
+    if (at) {
+      await runStep('datepicker', 'Setting schedule date and time...', 65, () => setSchedule(target, at));
+    }
+    await runStep('submit', at ? 'Scheduling post...' : 'Publishing post...', at ? 80 : 90, async () => {
+      const postBtn = await waitFor(target, { label: at ? 'Schedule' : 'Post', exact: true }, 5 * 60000, { enabled: true });
+      await jitter(800, 1600);
+      await click(target, postBtn);
+      await waitGone(target, { editor: true }, 60000);
+    });
+    if (!at) return { ok: true, postedAt: new Date().toISOString(), timings: { ...(currentAction?.timings || {}) } };
+
+    // Confirm the post landed: re-read the scheduled list in this same tab (read-only, never Post/Schedule).
+    const want = normText(text).slice(0, 40);
+    let verified = false;
+    await runStep('verify', 'Verifying in scheduled list...', 92, async () => {
+      await sleep(3000);
+      for (const end = Date.now() + 30000; !verified && Date.now() < end; await sleep(3000)) {
+        try {
+          await click(target, await waitFor(target, { label: 'Start a post' }, 30000));
+          await openScheduled(target);
+          const items = await find(target, { scheduled: true });
+          verified = Array.isArray(items) && items.some((e) => normText(e?.text).includes(want) || want.includes(normText(e?.text)));
+          await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000)).catch(() => {});
+        } catch { /* retry until deadline */ }
+      }
+    });
+    return { ok: true, scheduledFor: new Date(at).toISOString(), verified, timings: { ...(currentAction?.timings || {}) } };
   });
 }
 
 // Composer > clock > "Scheduled (N)" tab, then wheel-scroll until the lazy list stops growing.
 async function openScheduled(target) {
-  await click(target, await waitFor(target, { selector: 'svg#clock-medium' }, 30000));
-  await click(target, await waitFor(target, { label: 'Scheduled' }, 10000));
-  await sleep(2000);
+  await runStep('open_scheduled', 'Opening scheduled posts...', 30, async () => {
+    const btn = (await find(target, { viewScheduled: true })) || (await find(target, { scheduleClock: true }));
+    if (btn) await click(target, btn);
+    else await click(target, await waitFor(target, { scheduleClock: true }, 30000));
+    await click(target, await waitFor(target, { label: 'Scheduled' }, 10000)).catch(() => {});
+    await sleep(2000);
+  });
   // Stop when all N from the "Scheduled (N)" tab are loaded, or the count stops growing.
-  let prev = -1;
-  for (let stable = 0; stable < 3; ) {
-    const { count, total, x, y } = await find(target, { scheduledCount: true });
-    if (!count || (total != null && count >= total)) return; // unknown total: rely on "stopped growing"
-    stable = count === prev ? stable + 1 : 0;
-    prev = count;
-    await moveMouse(target, x, y);
-    await cdp(target, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: rand(300, 500) });
-    await sleep(rand(700, 1200));
-  }
+  await runStep('scroll', 'Loading scheduled posts list...', 60, async () => {
+    let prev = -1;
+    for (let stable = 0, loops = 0; stable < 3 && loops < 10; loops++) {
+      const { count, total, x, y } = await find(target, { scheduledCount: true });
+      if (!count || (total != null && count >= total)) return; // unknown total: rely on "stopped growing"
+      stable = count === prev ? stable + 1 : 0;
+      prev = count;
+      await moveMouse(target, x, y);
+      await cdp(target, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: rand(300, 500) });
+      await sleep(rand(700, 1200));
+    }
+  });
 }
 
 function listScheduled() {
   return inComposer(async (target) => {
     await openScheduled(target);
-    return find(target, { scheduled: true });
+    return runStep('extract', 'Extracting scheduled items...', 95, () => find(target, { scheduled: true }));
   });
 }
 
@@ -1091,20 +1405,27 @@ function listScheduled() {
 function deleteScheduled({ when }) {
   return inComposer(async (target) => {
     await openScheduled(target);
-    const dots = await find(target, { scheduledMenu: when });
-    if (!dots) throw new Error(`No scheduled post at "${when}"`);
-    if (dots.error) throw new Error(dots.error);
+    const dots = await runStep('find', `Locating scheduled post (${when})...`, 40, async () => {
+      const d = await find(target, { scheduledMenu: when });
+      if (!d) throw new Error(`No scheduled post at "${when}"`);
+      if (d.error) throw new Error(d.error);
+      return d;
+    });
     await click(target, dots);
     // Re-find right before each click: a closed menu must never turn into a click on another post.
     // Menu item "Delete post" and confirm button "Delete Post" match the same (case-insensitive) label.
-    await click(target, await waitFor(target, { label: 'Delete post', exact: true }, 5000));
-    await sleep(800); // let the menu close so only the confirm dialog's button is left
-    await click(target, await waitFor(target, { label: 'Delete Post', exact: true }, 5000));
-    await sleep(2000);
-    if ((await find(target, { scheduled: true })).some((p) => p.when === when)) {
-      throw new Error(`Post at "${when}" still listed after delete`);
-    }
-    return { ok: true, deleted: when };
+    await runStep('delete', 'Deleting post...', 75, async () => {
+      await click(target, await waitFor(target, { label: 'Delete post', exact: true }, 5000));
+      await sleep(800); // let the menu close so only the confirm dialog's button is left
+      await click(target, await waitFor(target, { label: 'Delete Post', exact: true }, 5000));
+      await sleep(2000);
+    });
+    await runStep('verify', 'Verifying post removal...', 95, async () => {
+      if ((await find(target, { scheduled: true })).some((p) => p.when === when)) {
+        throw new Error(`Post at "${when}" still listed after delete`);
+      }
+    });
+    return { ok: true, deleted: when, timings: { ...(currentAction?.timings || {}) } };
   });
 }
 
@@ -1544,17 +1865,17 @@ const postUrl = (p) => {
 };
 
 // feed: 'all' = own posts, 'reactions' = posts you liked/reacted to.
-async function loadMyPosts(target, limit, feed = 'all') {
+async function loadMyPosts(target, limit, feed = 'all', excludeHiring = false) {
   const me = await myProfile(target);
   await navigate(target, `https://www.linkedin.com${me}recent-activity/${feed}/`);
-  return collectPosts(target, limit);
+  return collectPosts(target, limit, excludeHiring, me);
 }
 
-async function collectPosts(target, limit) {
+async function collectPosts(target, limit, excludeHiring = false, me = null) {
   const seen = new Map();
   for (let stable = 0; seen.size < limit && stable < 2; ) {
     const before = seen.size;
-    for (const p of await find(target, { posts: true })) {
+    for (const p of await find(target, { posts: true, excludeHiring, me })) {
       const key = p.url || `${p.author}|${p.text.slice(0, 200)}`;
       if (!seen.has(key)) seen.set(key, p);
     }
@@ -1564,20 +1885,20 @@ async function collectPosts(target, limit) {
   return [...seen.values()].slice(0, limit);
 }
 
-// Post search, e.g. hiring posts. Search cards carry no post id, so url is null; profile points to the author.
-function searchPosts({ keywords, datePosted, limit = 10 }) {
+// Post search, e.g. hiring posts. Search cards carry post URLs when resolved.
+function searchPosts({ keywords, datePosted, limit = 10, excludeHiring = false }) {
   const u = new URL('https://www.linkedin.com/search/results/content/');
   u.searchParams.set('keywords', keywords);
   if (datePosted) u.searchParams.set('datePosted', `"${datePosted}"`);
   return inTab(u.href, async (target) => {
-    for (let i = 0; i < 40 && !(await find(target, { posts: true })).length; i++) await sleep(500);
-    return collectPosts(target, limit);
+    for (let i = 0; i < 40 && !(await find(target, { posts: true, excludeHiring })).length; i++) await sleep(500);
+    return collectPosts(target, limit, excludeHiring);
   });
 }
 
-function listMyPosts({ limit = 10, feed = 'all' }) {
+function listMyPosts({ limit = 10, feed = 'all', excludeHiring = false }) {
   if (!['all', 'reactions'].includes(feed)) throw new Error(`Unknown feed: ${feed}`);
-  return inTab(FEED_URL, (target) => loadMyPosts(target, limit, feed));
+  return inTab(FEED_URL, (target) => loadMyPosts(target, limit, feed, excludeHiring));
 }
 
 // Opens a post, expands every collapsed reply/comment list, returns threads with needsReply flags.

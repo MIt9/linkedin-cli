@@ -20,6 +20,14 @@ function compatible(a, b) {
 
 const helloMsg = (version, extensionId) => ({ type: 'hello', version, extensionId });
 
+const progressMsg = (id, step, percent, message) => ({
+  type: 'progress',
+  id,
+  step,
+  ...(percent != null ? { percent } : {}),
+  message,
+});
+
 // What the extension must do with one message from the service. Pure: background.js applies the effects.
 //   { reply?, set?, remove?, badge?, block?, dispatch? }
 function onServerMessage(msg, extVersion) {
@@ -55,4 +63,4 @@ function haltError(reason) {
   return Object.assign(new Error(`HALT: ${reason}`), { code: 'HALT', reason });
 }
 
-if (typeof module !== 'undefined') module.exports = { DEFAULT_PORT, parsePort, wsUrl, compatible, helloMsg, onServerMessage, shouldReload, errorReply, haltError };
+if (typeof module !== 'undefined') module.exports = { DEFAULT_PORT, parsePort, wsUrl, compatible, helloMsg, progressMsg, onServerMessage, shouldReload, errorReply, haltError };
