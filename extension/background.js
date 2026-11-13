@@ -576,20 +576,47 @@ function pageFind(spec) {
       return m ? m[0] : null;
     };
 
-    const domUrn = (card) => {
-      for (const attr of ['data-urn', 'data-id', 'data-entity-urn', 'data-activity-urn']) {
+    const decodeBase64Sint64 = (str) => {
+      try {
+        if (!str || typeof str !== 'string') return null;
+        const clean = str.replace(/[-_]/g, (m) => (m === '-' ? '+' : '/'));
+        const raw = atob(clean);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        for (let i = 0; i < bytes.length; i++) {
+          if (bytes[i] === 0x08) {
+            let val = 0n, shift = 0n;
+            for (let j = i + 1; j < bytes.length; j++) {
+              const b = BigInt(bytes[j]);
+              val |= (b & 0x7fn) << shift;
+              shift += 7n;
+              if ((b & 0x80n) === 0n) {
+                const decoded = ((val >> 1n) ^ (-(val & 1n))).toString();
+                if (/^\d{16,22}$/.test(decoded)) return `urn:li:activity:${decoded}`;
+                break;
+              }
+            }
+          }
+        }
+      } catch {}
+      return null;
+    };
+
+    const domUrn = (card, b) => {
+      for (const attr of ['data-urn', 'data-id', 'data-entity-urn', 'data-activity-urn', 'data-chameleon-urn']) {
         const u = matchUrn(card.getAttribute?.(attr));
         if (u) return u;
       }
-      const withUrn = card.querySelectorAll('[data-urn], [data-id], [data-entity-urn], [data-activity-urn]');
+      const withUrn = card.querySelectorAll('[data-urn], [data-id], [data-entity-urn], [data-activity-urn], [data-chameleon-urn], [id*="urn:li:"]');
       for (const el of withUrn) {
-        for (const attr of ['data-urn', 'data-id', 'data-entity-urn', 'data-activity-urn']) {
+        for (const attr of ['data-urn', 'data-id', 'data-entity-urn', 'data-activity-urn', 'data-chameleon-urn', 'id']) {
           const u = matchUrn(el.getAttribute?.(attr));
           if (u) return u;
         }
       }
       for (const a of card.querySelectorAll('a')) {
-        const href = a.href || '';
+        let href = a.href || '';
+        try { href = decodeURIComponent(href); } catch {}
         const u = matchUrn(href);
         if (u) return u;
         const act = href.match(/activity[ -](\d{16,22})/);
@@ -605,6 +632,27 @@ function pageFind(spec) {
         if (ugc) return `urn:li:ugcPost:${ugc}`;
         const act = tr.match(/activityId=(\d+)/)?.[1];
         if (act) return `urn:li:activity:${act[1]}`;
+      }
+      // Check protobuf IDs in card elements (replaceableCommentTools, etc.)
+      for (const el of card.querySelectorAll('[id*="replaceableCommentTools"], [id*="replaceableComment"]')) {
+        const id = el.id || '';
+        const token = id.split(/[-_]/)[0];
+        const u = decodeBase64Sint64(token);
+        if (u) return u;
+      }
+      for (const el of card.querySelectorAll('[id]')) {
+        const id = el.id || '';
+        const m = id.match(/^([A-Za-z0-9+/=_-]{12,40})-/);
+        if (m) {
+          const u = decodeBase64Sint64(m[1]);
+          if (u) return u;
+        }
+      }
+      if (b) {
+        for (const attr of ['data-urn', 'data-id', 'data-entity-urn', 'data-activity-urn']) {
+          const u = matchUrn(b.getAttribute?.(attr) || b.parentElement?.getAttribute?.(attr));
+          if (u) return u;
+        }
       }
       return null;
     };
@@ -659,7 +707,27 @@ function pageFind(spec) {
     return ctl.map((b) => {
       let card = b;
       while (card.parentElement && card.parentElement !== main && count(card.parentElement) === 1) card = card.parentElement;
-      const urn = domUrn(card) || fiberUrn(card, b);
+      let urn = domUrn(card, b) || fiberUrn(card, b);
+      if (!urn && b && typeof b.dispatchEvent === 'function') {
+        try {
+          const opts = { bubbles: true, cancelable: true, view: window };
+          b.dispatchEvent(new PointerEvent('pointerdown', opts));
+          b.dispatchEvent(new MouseEvent('mousedown', opts));
+          b.dispatchEvent(new PointerEvent('pointerup', opts));
+          b.dispatchEvent(new MouseEvent('mouseup', opts));
+          b.dispatchEvent(new MouseEvent('click', opts));
+
+          const menus = document.querySelectorAll('.artdeco-dropdown__content, [role="menu"]');
+          for (const m of menus) {
+            for (const item of m.querySelectorAll('a, button, li, div')) {
+              const u = matchUrn(item.getAttribute?.('data-urn') || item.getAttribute?.('data-id') || item.getAttribute?.('data-clipboard-text') || item.href);
+              if (u) { urn = u; break; }
+            }
+            if (urn) break;
+          }
+          b.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        } catch {}
+      }
       const text = textBox(card).slice(0, 1500);
       if (spec.excludeHiring) {
         const isHiring = /#hiring\b|we(?:'re| are) hiring|hiring for/i.test(text)
