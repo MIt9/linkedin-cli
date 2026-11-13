@@ -795,10 +795,14 @@ function pageFind(spec) {
     if (!ed) return null;
     let submit = null;
     for (let p = ed.parentElement; p && !submit; p = p.parentElement) {
-      submit = [...p.querySelectorAll('button')].find((x) => visible(x) && (x.innerText || '').trim() === 'Comment');
+      submit = [...p.querySelectorAll('button')].find((x) => visible(x)
+        && (/^Comment$/i.test((x.innerText || '').trim())
+          || /^Comment$/i.test(x.getAttribute('aria-label') || '')
+          || x.classList.contains('comments-comment-box__submit-button')));
     }
     ed.scrollIntoView({ block: 'center' });
-    return { editor: center(ed), text: ed.innerText.trim(), submit: submit && !submit.disabled ? center(submit) : null };
+    const isSubDisabled = submit ? (submit.disabled || submit.getAttribute('aria-disabled') === 'true' || submit.classList.contains('artdeco-button--disabled')) : true;
+    return { editor: center(ed), text: ed.innerText.trim(), submit: submit && !isSubDisabled ? center(submit) : null };
   }
 
   // Reply action inside one comment, the reply editor that follows it, and that editor's submit button.
@@ -2042,6 +2046,7 @@ function commentPost({ post, text }) {
     if (box.text) throw new Error('Comment box already has a draft; not overwriting it');
     await click(target, box.editor);
     await typeText(target, text, { shiftNewlines: true });
+    await jitter(400, 800);
     const ready = await waitFor(target, { postEditor: true }, 5000);
     if (!ready.submit) throw new Error('Comment button not found or disabled');
     const before = await commentIds(target);
