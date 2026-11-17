@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { openDb } from "../src/db";
 import { join } from "node:path";
 import { cli, fakeExt, startSvc, type Svc } from "./helpers";
+import { VERSION } from "../src/config";
 
 describe("Sub-step execution timers and benchmarks", () => {
   let svc: Svc;
@@ -96,7 +97,7 @@ describe("Progress reporting and live updates", () => {
     await new Promise<void>((resolve, reject) => {
       extWs = new WebSocket(`ws://127.0.0.1:${svc.port}/ext`, { headers: { Origin: "chrome-extension://fake" } } as any);
       extWs.onopen = () => {
-        extWs.send(JSON.stringify({ type: "hello", version: "0.2.7", extensionId: "fake-id" }));
+        extWs.send(JSON.stringify({ type: "hello", version: VERSION, extensionId: "fake-id" }));
         resolve();
       };
       extWs.onerror = reject;
