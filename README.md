@@ -210,6 +210,8 @@ Read-only задача (пошук, списки, читання) без від�
 
 ## Skill для Claude Code
 
+**Easy Apply (лише підготовка).** `linkedin job apply JOB --resume ... --phone ... --no-follow --answer "питання=значення" --confirm` відкриває діалог, заповнює відоме, проходить Next/Review і зупиняється перед «Submit application». Кнопку Submit CLI не натискає ніколи (немає такого прапорця); `--state` лише читає відкритий діалог. Подає заявку сам користувач у Chrome.
+
 `skills/linkedin-cli-usage/SKILL.md` пояснює агенту, як користуватися CLI: перевірка стану, формат виводу, правило preview і `--confirm`, ліміти, `unverified`, типові сценарії. Сам CLI працює і без skill. Встановлення з клону репозиторію:
 
 ```

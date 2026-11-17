@@ -77,6 +77,12 @@ const prep: Record<string, (a: any) => any> = {
   replyComment: (a) => { str(a, "post"); str(a, "commentId"); str(a, "text", 1250); return a; },
   likeComment: (a) => { str(a, "post"); str(a, "commentId"); return a; },
   commentPost: (a) => { str(a, "post"); str(a, "text", 1250); return a; },
+  prepareApply: (a) => {
+    str(a, "job");
+    for (const k of ["resume", "phone"]) if (a[k] !== undefined) str(a, k, 200);
+    if (a.answers !== undefined && !(Array.isArray(a.answers) && a.answers.every((x: unknown) => typeof x === "string" && x.indexOf("=") > 0))) fail("INVALID", 'each --answer must look like "question substring=value"');
+    return a;
+  },
   searchJobs: (a) => { str(a, "keywords"); intIn(a, "page", 1, 40); return a; },
   searchPosts: (a) => { str(a, "keywords"); intIn(a, "limit", 1, 50); return a; },
   respondInvitation: (a) => {

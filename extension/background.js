@@ -2,7 +2,7 @@
 // Talks to the local CLI service over WebSocket and drives LinkedIn through
 // chrome.debugger (CDP), so every click/keystroke is a trusted browser input event.
 
-importScripts('protocol.js');
+importScripts('protocol.js', 'apply.js');
 const FEED_URL = 'https://www.linkedin.com/feed/';
 
 // ---------- WebSocket link to CLI service ----------
@@ -1697,6 +1697,37 @@ function saveJob({ job }) {
   });
 }
 
+// Easy Apply, prepare only. The walker (apply.js) can click Next/Review and nothing else; Submit is never clicked.
+const evalApply = async (target, op) => {
+  const { result, exceptionDetails } = await cdp(target, 'Runtime.evaluate', { expression: `(${pageApply})(${JSON.stringify(op)})`, returnByValue: true });
+  if (exceptionDetails) throw new Error(exceptionDetails.exception?.description || 'evaluate failed');
+  if (result.value?.error) throw new Error(result.value.error);
+  return result.value;
+};
+const applyDriver = (target) => ({
+  state: () => evalApply(target, { read: true }),
+  fill: (key, value) => evalApply(target, { fill: { key, value } }),
+  resume: (name) => evalApply(target, { resume: name }),
+  follow: (on) => evalApply(target, { follow: on }),
+  clickNav: async (b) => { guardLabel(b.label); await click(target, b); },
+  settle: () => sleep(1200),
+});
+
+// Read-only: the dialog that is already open in the current LinkedIn tab.
+async function applyState() {
+  return toView(await applyDriver(await linkedinTab()).state(), {});
+}
+
+function prepareApply({ job, resume, phone, follow, answers }) {
+  return inTab(jobUrl(job), async (target) => {
+    await waitFor(target, { job: true }, 20000);
+    await click(target, await evalApply(target, { open: true }));
+    await sleep(1500);
+    await evalApply(target, { read: true }); // throws if the dialog did not open
+    return walkApply(applyDriver(target), { resume, phone, follow, answers });
+  });
+}
+
 // ---------- Notifications ----------
 
 const ACTIONABLE = new Set(['reply', 'mention', 'comment']);
@@ -2172,6 +2203,10 @@ const handlers = {
 
   jobTracker: (args) => serial(() => jobTracker(args)),
 
+  applyState: (args) => serial(() => applyState(args)),
+
+  prepareApply: (args) => serial(() => prepareApply(args)),
+
   searchPosts: (args) => serial(() => searchPosts(args)),
 
   listInvitations: (args) => serial(() => listInvitations(args)),
@@ -2241,7 +2276,7 @@ const handlers = {
 // Keep in sync with READ_ONLY in src/tools.ts (tests/queue.test.ts checks it).
 const READ_ONLY = ['listScheduled', 'searchPeople', 'getProfile', 'listNotifications', 'searchJobs', 'getJob', 'jobTracker',
   'searchPosts', 'listInvitations', 'listConversations', 'readConversation', 'listMyPosts', 'getComments',
-  'unansweredComments', 'snapshot', 'readPage', 'listTabs', 'useTab'];
+  'unansweredComments', 'snapshot', 'readPage', 'listTabs', 'useTab', 'applyState'];
 for (const name of READ_ONLY) {
   const h = handlers[name];
   if (h) handlers[name] = (args) => { chainLimit = 3 * 60000; try { return h(args); } finally { chainLimit = 20 * 60000; } };

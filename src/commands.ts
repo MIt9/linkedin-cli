@@ -13,7 +13,7 @@ const E = (d: string, def: string | undefined, ...enum_: string[]): O => ({ k: "
 type Effect = "read" | "outward" | "destructive" | "local";
 type Meta = { d: string; fx: Effect; out: string; ex: string[]; notes?: string; opts?: Record<string, O> };
 type Def = Meta & {
-  tool?: string; pos?: string; posd?: string; posNum?: boolean; opts?: Record<string, O>; req?: string[]; fix?: (a: Record<string, any>) => Record<string, any>;
+  pick?: (a: Record<string, any>) => string; tool?: string; pos?: string; posd?: string; posNum?: boolean; opts?: Record<string, O>; req?: string[]; fix?: (a: Record<string, any>) => Record<string, any>;
   method?: "call" | "enqueue" | "queue"; qaction?: string; alias?: string[];
 };
 
@@ -140,13 +140,25 @@ export const DEFS: Record<string, Def> = {
     }, req: ["keywords"],
   },
   "job get": {
-    tool: "getJob", pos: "job", posd: "Job id or URL.", d: "Read one job posting. Never applies.", fx: "read",
+    tool: "getJob", pos: "job", posd: "Job id or URL.", d: "Read one job posting. Never applies; to fill the Easy Apply dialog (without submitting) use 'job apply'.", fx: "read",
     out: '{ url, top (title, company, location, posted, applicants...), sections: { "About the job", "About the company", "People you can reach out to" }, easyApply, applyUrl, saved }.', ex: [`${L} job get 1234567890`],
   },
   "job save": {
     tool: "saveJob", pos: "job", posd: "Job id or URL.", d: "Save a job to your private Saved jobs list. Never applies.", fx: "outward",
     notes: "Changes your LinkedIn Saved jobs (private, no one else sees it). No --confirm needed and not counted in the action budget.",
     out: "Save result.", ex: [`${L} job save 1234567890`],
+  },
+  "job apply": {
+    tool: "prepareApply", pick: (a) => (a.state ? "applyState" : "prepareApply"), pos: "job", posd: "Job id or URL.",
+    d: "Prepare an Easy Apply application: open the dialog, fill what the flags give, walk Next/Review, and STOP before 'Submit application'. It never submits; you click Submit yourself in Chrome.", fx: "outward",
+    notes: `${PV} Checked against the budget, gap and pause, but not counted. Changes only an unsent LinkedIn draft. Fields it cannot answer stay empty and are listed under \`empty\`/\`emptyRequired\`. With --state nothing is changed: it only reads the dialog already open in the current LinkedIn tab (no --confirm, no navigation). There is deliberately no flag that clicks Submit.`,
+    out: "{ step, progress, fields: [{ label, type, value, required, empty, options? }], resumes: [{ name, date, selected }], resume: { name, date } | null, follow: { label, checked } | null, applied, unmatched, clicked, empty, emptyRequired, submitButtonPresent, readyToSubmit, submitted: false }.",
+    ex: [`${L} job apply 1234567890 --resume "Resume_2026" --phone "+380501234567" --no-follow --answer "years of experience=8" --confirm`, `${L} job apply 1234567890 --state`],
+    opts: {
+      resume: S("Saved resume to pick: part of its file name or date text."), phone: S("Phone number for the contact step."), "no-follow": B("Untick the pre-ticked \"Follow <company>\" box."),
+      answer: M("\"question substring=value\" for a form question (text, select, radio, checkbox). Repeatable.", "answers"), state: B("Only read the open dialog's state; change nothing."),
+    },
+    fix: ({ noFollow, ...a }) => (noFollow ? { ...a, follow: false } : a),
   },
   "job tracker": {
     tool: "jobTracker", d: "Show your job tracker (first page, ~10 jobs).", fx: "read",
@@ -315,7 +327,7 @@ export function build(def: Def, values: Record<string, any>, positionals: string
   }
   if (def.method === "queue") return { method: "queue", params: { action: def.qaction, id: args._pos, status: args.status, limit: args.limit } };
   const final = def.fix ? def.fix(args) : args;
-  return { method: "call", params: { tool: def.tool, args: final, confirm } };
+  return { method: "call", params: { tool: def.pick?.(final) ?? def.tool, args: final, confirm } };
 }
 
 // ---- Help data (derived from the same table) ----

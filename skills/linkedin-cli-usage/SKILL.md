@@ -100,7 +100,10 @@ linkedin people profile PROFILE_URL         # opening a profile is visible to it
 linkedin post search --keywords "hiring react" --date-posted past-week
 linkedin job search --keywords "Tech Lead React" --remote --posted-within week
 linkedin job get JOB_ID_OR_URL              # never applies; `job save` only saves privately
+linkedin job apply JOB_ID_OR_URL --resume "cv" --phone "+380..." --no-follow --answer "years=8" [--confirm]
+linkedin job apply JOB_ID_OR_URL --state    # read the already open Easy Apply dialog, change nothing
 ```
+`job apply` only PREPARES an Easy Apply form: it fills what the flags give, walks Next/Review and stops before "Submit application" (it never clicks Submit and has no flag for it). Read `emptyRequired`, `resume` (name and date), `follow` and `readyToSubmit` from its output, tell the user what is missing, and let the user click Submit in Chrome. Preview without `--confirm` first.
 `people connect` and `message send` are outward: preview, show the person and text, confirm.
 
 **Posts**

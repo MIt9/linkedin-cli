@@ -33,6 +33,8 @@ const table: [string[], string, object][] = [
   [["job", "search", "--keywords", "k", "--location", "L", "--remote", "--easy-apply", "--posted-within", "week", "--page", "2"], "searchJobs", { keywords: "k", location: "L", remote: true, easyApply: true, postedWithin: "week", page: 2 }],
   [["job", "get", "J"], "getJob", { job: "J" }],
   [["job", "save", "J"], "saveJob", { job: "J" }],
+  [["job", "apply", "J", "--resume", "r", "--phone", "p", "--no-follow", "--answer", "a=b", "--answer", "c=d", "--confirm"], "prepareApply", { job: "J", resume: "r", phone: "p", follow: false, answers: ["a=b", "c=d"] }],
+  [["job", "apply", "J", "--state"], "applyState", { job: "J", state: true }],
   [["job", "tracker", "--stage", "saved"], "jobTracker", { stage: "saved" }],
   [["post", "search", "--keywords", "k", "--date-posted", "past-week", "--limit", "5"], "searchPosts", { keywords: "k", datePosted: "past-week", limit: 5 }],
   [["notification", "list", "--limit", "5", "--actionable-only"], "listNotifications", { limit: 5, actionableOnly: true }],
