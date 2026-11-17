@@ -262,6 +262,14 @@ function pageFind(spec) {
     return null;
   }
 
+  // LinkedIn's "post deleted / not found" page: short page, one of these phrases in main/headings.
+  if (spec.postGone) {
+    const GONE = /this post (was|has been) (deleted|removed)|post not found|this content isn'?t available|page not found/i;
+    const src = document.body.innerText.length < 3000 ? document.body : document.querySelector('main');
+    const m = src && (src.innerText || '').match(GONE);
+    return m ? m[0] : null;
+  }
+
   if (spec.scroll) {
     const s = document.scrollingElement;
     return { atBottom: s.scrollTop + innerHeight >= s.scrollHeight - 5, height: s.scrollHeight };
@@ -2070,10 +2078,20 @@ async function meOnPost(target, url) {
   return me;
 }
 
+// Turns a missing element on a comment tool's page into a precise reason instead of "Element not found".
+async function postProblem(target, what) {
+  const gone = await find(target, { postGone: true }).catch(() => null);
+  if (gone) return new Error(`POST_UNAVAILABLE: "${gone}" (post deleted or removed); ${what} impossible, skip it`);
+  return null;
+}
+
 function commentPost({ post, text }) {
   return inTab(postUrl(post), async (target) => {
     const me = await meOnPost(target, postUrl(post));
-    const box = await waitFor(target, { postEditor: true }, 20000);
+    const box = await waitFor(target, { postEditor: true }, 20000).catch(async (e) => {
+      throw (await postProblem(target, 'commenting'))
+        || new Error(`COMMENTS_RESTRICTED: no comment box on the post (author limited comments, e.g. to 1st-degree connections, or the post is being removed); original: ${e.message}`);
+    });
     if (box.text) throw new Error('Comment box already has a draft; not overwriting it');
     await click(target, box.editor);
     await typeText(target, text, { shiftNewlines: true });
@@ -2097,7 +2115,7 @@ function replyComment({ post, commentId, text }) {
       await sleep(rand(800, 1500));
     }
     const btn = await find(target, { commentReply: commentId });
-    if (!btn) throw new Error(`Comment ${commentId} not found on the post`);
+    if (!btn) throw (await postProblem(target, 'replying')) || new Error(`Comment ${commentId} not found on the post`);
     await click(target, btn);
     const box = await waitFor(target, { replyEditor: commentId }, 10000);
     await click(target, box.editor);
@@ -2123,7 +2141,7 @@ function likeComment({ post, commentId }) {
       await sleep(rand(800, 1500));
     }
     const btn = await find(target, { commentLike: commentId });
-    if (!btn) throw new Error(`Like button of comment ${commentId} not found on the post`);
+    if (!btn) throw (await postProblem(target, 'liking')) || new Error(`Like button of comment ${commentId} not found on the post (comment deleted, or thread re-rendered after a reply: like BEFORE replying)`);
     if (btn.liked) return { status: 'already_liked', id: commentId };
     await jitter(600, 1400);
     await click(target, btn);

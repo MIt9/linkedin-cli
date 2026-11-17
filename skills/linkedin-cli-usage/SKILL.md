@@ -83,6 +83,11 @@ linkedin comment reply POST_URL --comment-id ID --text "..."          # preview
 linkedin comment reply POST_URL --comment-id ID --text "..." --confirm   # after approval
 ```
 
+**Order inside one comment thread: `comment like` BEFORE `comment reply`.**
+After a reply is sent LinkedIn re-renders the thread's React DOM (scroll shifts,
+ids and containers change), so a later `comment like` fails with
+`EXTENSION_ERROR: Like button not found`. Like first, then reply.
+
 **Comment on posts I liked but have not commented on**
 ```bash
 linkedin post list --feed reactions --limit 10     # url may be null for some items
@@ -129,6 +134,26 @@ linkedin queue cancel ID                       # only waiting jobs
 `tabs list`, `tabs use TABID`, `tabs clear`, `browser snapshot`, `browser read`,
 `browser click --label ...`, `browser type --text ...`. Click and type are outward and
 need `--confirm`; prefer the dedicated commands.
+
+## Failure report (mandatory)
+
+If any command in a run fails, the final report must end with a section
+"What went wrong (error diagnostics)". For every failed item give:
+
+1. the exact error code/message, quoted (`EXTENSION_ERROR: Like button not found`);
+2. the technical cause, stated as one of: DOM mutation after an earlier action,
+   post deleted/removed, comment box absent (commenting restricted, e.g. 1st-degree
+   only), selector/UI-language mismatch, rate limit/HALT;
+3. the fix or next step (reorder actions, skip the post, retry later, ask the user).
+
+Known cases:
+- `Like button not found` after a reply: DOM rebuilt; like before reply.
+- `Post not found` / "This post was deleted or removed": the post vanished between
+  reading the feed and acting. Skip it; do not retry.
+- `Element not found: {"postEditor": true}`: page loaded but no comment box. The
+  author restricted comments or the post is being removed. Skip it; say which.
+
+Do not summarise failures as "some actions failed"; list each one.
 
 ## Facts worth knowing
 
