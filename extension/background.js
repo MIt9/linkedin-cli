@@ -58,7 +58,7 @@ async function connect() {
       const handler = handlers[msg.tool];
       if (!handler) throw new Error(`Unknown tool: ${msg.tool}`);
       const result = await handler(msg.args || {});
-      const timings = { ...currentAction.timings };
+      const timings = { ...(currentAction?.timings || {}) };
       if (result && typeof result === 'object' && !Array.isArray(result) && !result.timings) {
         result.timings = timings;
       }
@@ -251,7 +251,9 @@ function pageFind(spec) {
 
   let dlg = null;
   if (spec.dialog) {
-    dlg = all.filter((el) => el.matches('[role=dialog],[role=alertdialog],dialog,.artdeco-modal') && visible(el)).at(-1);
+    const dialogs = all.filter((el) => el.matches('[role=dialog],[role=alertdialog],dialog,.artdeco-modal') && visible(el));
+    const modalDialogs = dialogs.filter((el) => el.matches('.artdeco-modal, [class*="artdeco-modal"]') || !el.closest('.msg-overlay-container, .msg-overlay-bubble-header, [class*="msg-overlay"]'));
+    dlg = (modalDialogs.length ? modalDialogs : dialogs).at(-1);
     if (!dlg) return null;
     all = all.filter((el) => dlg.contains(el));
   }
@@ -453,7 +455,11 @@ function pageFind(spec) {
     const byProfile = spec.chatProfile ? chats.filter((c) => c.inmail && c.profile === spec.chatProfile) : [];
     const byName = spec.chatName ? chats.filter((c) => normalize(c.title) === normalize(spec.chatName)
       && (!spec.chatProfile || !c.inmail)) : [];
-    const matches = byProfile.length ? byProfile : byName;
+    let matches = byProfile.length ? byProfile : byName;
+    if (matches.length > 1 && matches.some((c) => c.editor)) {
+      const withEditor = matches.filter((c) => c.editor);
+      if (withEditor.length === 1) matches = withEditor;
+    }
     if ((spec.chatName || spec.chatProfile) && matches.length > 1) return { error: 'Several open conversations match this recipient; close the extras and retry' };
     const chat = (spec.chatName || spec.chatProfile) ? matches[0] : chats.at(-1);
     if (!chat) return null;
@@ -920,17 +926,18 @@ function pageFind(spec) {
     // a generic visible textbox can be an unrelated messaging overlay.
     const fields = all.filter((e) => visible(e) && e.matches('textarea, input[type=text], input:not([type]), [contenteditable=true], [role=textbox]')
       && (spec.dialog || !e.closest('.msg-overlay-container, .msg-overlay-conversation-bubble, .msg-form')));
-    const isNote = (e) => /note|message/i.test([e.id, e.getAttribute('name'), e.getAttribute('aria-label'), e.getAttribute('placeholder')].filter(Boolean).join(' '));
-    const candidates = spec.dialog && fields.length === 1 ? fields : fields.filter(isNote);
-    if (candidates.length !== 1) return null;
-    const el = candidates[0];
+    const isNote = (e) => e.tagName === 'TEXTAREA' || /note|message|custom|invitation/i.test([e.id, e.getAttribute('name'), e.getAttribute('aria-label'), e.getAttribute('placeholder')].filter(Boolean).join(' '));
+    const candidates = fields.filter(isNote);
+    const el = candidates.find((e) => e.tagName === 'TEXTAREA') || candidates[0] || (spec.dialog && fields.length === 1 ? fields[0] : null);
+    if (!el) return null;
     el.scrollIntoView({ block: 'center' });
     let send = null;
     for (let p = el.parentElement; p && p !== document.body && !send; p = p.parentElement) {
       const editors = fields.filter((field) => p.contains(field));
       if (editors.length > 1) break;
       const buttons = [...p.querySelectorAll('button,a,[role=button]')].filter((b) => visible(b) && /^(Send|Send invitation|Send now)$/i.test(name(b)));
-      if (buttons.length === 1 && !buttons[0].disabled && buttons[0].getAttribute('aria-disabled') !== 'true') send = buttons[0];
+      const sendBtn = buttons.find((b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true') || buttons[0];
+      if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') send = sendBtn;
     }
     return { ...center(el), value: el.value ?? el.innerText ?? '', send: send ? center(send) : null };
   }
@@ -1856,7 +1863,8 @@ async function connectPerson({ profile, note }) {
     let noteSent = false;
     if (state === 'dialog') {
       if (/email/i.test(((await find(target, { dialog: true, text: true })) || []).join(' '))) {
-        await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000));
+        const closeBtn = await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel', 'Close'], exact: true }, 5000).catch(() => null);
+        if (closeBtn) await click(target, closeBtn);
         throw new Error('LinkedIn requires their email to connect');
       }
       if (note) {
@@ -1866,7 +1874,8 @@ async function connectPerson({ profile, note }) {
         const field = (await waitFor(target, { dialog: true, invitationNote: true }, 5000).catch(() => null))
           || (await waitFor(target, { invitationNote: true }, 3000).catch(() => null));
         if (!field) {
-          await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000)).catch(() => {});
+          const closeBtn = await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel', 'Close'], exact: true }, 5000).catch(() => null);
+          if (closeBtn) await click(target, closeBtn).catch(() => {});
           throw new Error('No note field (free personalized-note limit used?). Nothing sent; retry without note.');
         }
         const noteText = note.replace(/\s*\n\s*/g, ' ');
