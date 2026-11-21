@@ -50,6 +50,7 @@ async function connect() {
       id: msg.id,
       jobId: typeof msg.jobId === 'number' ? msg.jobId : (typeof msg.id === 'number' ? msg.id : undefined),
       tool: msg.tool,
+      accountMode: msg.args?.__accountMode === 'premium' ? 'premium' : 'standard',
       timings: {},
     };
     const logId = await logStart(msg.tool, msg.args || {});
@@ -177,7 +178,17 @@ async function runStep(name, message, percent, fn) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jitter = (min, max) => sleep(min + Math.random() * (max - min));
-const cdp = (target, method, params) => chrome.debugger.sendCommand(target, method, params);
+const debuggerError = (e, operation) => {
+  const message = String(e?.message || e);
+  if (/Cannot access a chrome-extension:\/\/ URL of different extension/i.test(message)) {
+    return new Error(`Chrome denied debugger ${operation}: ${message}. Another extension's page or frame may be present in this tab. Leave the form open; check other extensions' access to LinkedIn and retry only after reviewing the draft.`);
+  }
+  return e;
+};
+const cdp = async (target, method, params) => {
+  try { return await chrome.debugger.sendCommand(target, method, params); }
+  catch (e) { throw debuggerError(e, method); }
+};
 
 // The debugger stays attached between calls; after a tab closes or the user presses Cancel on the
 // infobar, onDetach drops it and the next attach() re-attaches.
@@ -186,7 +197,8 @@ chrome.debugger.onDetach.addListener(({ tabId }) => attached.delete(tabId));
 
 async function attach(tabId) {
   if (attached.has(tabId)) return { tabId };
-  await chrome.debugger.attach({ tabId }, '1.3');
+  try { await chrome.debugger.attach({ tabId }, '1.3'); }
+  catch (e) { throw debuggerError(e, 'attach'); }
   attached.add(tabId);
   return { tabId };
 }
@@ -239,7 +251,7 @@ function pageFind(spec) {
 
   let dlg = null;
   if (spec.dialog) {
-    dlg = all.filter((el) => el.matches('[role=dialog],[role=alertdialog],dialog') && visible(el)).at(-1);
+    dlg = all.filter((el) => el.matches('[role=dialog],[role=alertdialog],dialog,.artdeco-modal') && visible(el)).at(-1);
     if (!dlg) return null;
     all = all.filter((el) => dlg.contains(el));
   }
@@ -311,18 +323,28 @@ function pageFind(spec) {
       .filter((x) => x.h);
     if (!secs.length) return null;
     const top = secs[0];
+    // LinkedIn can wrap the entire profile in the first section. Exclude nested
+    // content sections from the top card instead of returning every post and action.
+    const heading = top.s.querySelector('h1,h2');
+    const nested = [...top.s.querySelectorAll('section')].filter((s) =>
+      s.querySelector('h1,h2') && !s.contains(heading));
+    let topText = top.s.innerText;
+    for (const section of nested) {
+      const text = section.innerText;
+      if (text) topText = topText.replace(text, '');
+    }
     const skip = /^(People you may know|You might like|More profiles|People also viewed|Ad Options|Don’t want to see this|Activity|Connected apps)/;
     const sections = {};
     const details = [];
     for (const { s, h } of secs.slice(1)) {
-      if (h === top.h || skip.test(h) || sections[h]) continue;
+      if (h === top.h || skip.test(h) || (spec.accountMode === 'premium' && /^Explore Premium profiles/i.test(h)) || sections[h]) continue;
       sections[h] = lines(s).slice(1);
       for (const a of s.querySelectorAll('a[href*="/details/"]')) details.push(new URL(a.href).pathname);
     }
     return {
       name: top.h,
-      top: lines(top.s),
-      actions: [...top.s.querySelectorAll('button,a')].filter(visible).map(name).filter(Boolean),
+      top: topText.split('\n').map((l) => l.trim()).filter((l, i, a) => l && l !== a[i - 1]),
+      actions: [...top.s.querySelectorAll('button,a')].filter((el) => !nested.some((s) => s.contains(el)) && visible(el)).map(name).filter(Boolean),
       sections,
       details: [...new Set(details)],
     };
@@ -386,40 +408,86 @@ function pageFind(spec) {
   // Open chat (full /messaging/ page or the overlay bubble, which lives in a shadow root).
   // Sender/time are printed only on the first message of a group, so carry them forward.
   if (spec.chat) {
-    const editor = all.filter((el) => el.matches('.msg-form__contenteditable') && visible(el)).at(-1);
-    if (!editor) return null;
-    let box = editor;
-    while (box && !box.querySelector?.('.msg-s-message-list')) box = box.parentElement;
-    if (!box) return null;
-    const list = box.querySelector('.msg-s-message-list');
+    const editors = all.filter((el) => (el.matches('.msg-form__contenteditable')
+      || (isEditor(el) && el.closest('.msg-inmail-compose-form-v2, .msg-overlay-conversation-bubble, .msg-conversation-container'))) && visible(el));
+    const chatFor = (editor) => {
+      const inmail = editor.closest('.msg-inmail-compose-form-v2');
+      const boundary = editor.closest('.msg-overlay-conversation-bubble, .msg-conversation-container, main');
+      let box = inmail || editor;
+      while (!inmail && box && box !== boundary?.parentElement && !box.querySelector?.('.msg-s-message-list')) box = box.parentElement;
+      if (box === boundary?.parentElement) box = null;
+      if (!box) box = inmail || editor.closest('.msg-overlay-conversation-bubble, .msg-conversation-container, form, div.msg-form') || editor.parentElement;
+      let title = inmail ? txt(inmail, '.msg-compose__profile-link') : '';
+      for (let p = box, i = 0; p && !title && i < 8; p = p.parentElement, i++) {
+        title = txt(p, '.msg-entity-lockup__entity-title, .msg-overlay-bubble-header__title, [data-view-name="msg-overlay-conversation-bubble-header"] h2, button[aria-label*="Remove"] span, h2');
+        if (!title) {
+          const removeBtn = p.querySelector?.('button[aria-label^="Remove "]');
+          if (removeBtn) title = (removeBtn.getAttribute('aria-label') || '').replace(/^Remove\s+/i, '').trim();
+        }
+      }
+      const link = inmail?.querySelector('.msg-compose__profile-link');
+      const profile = link ? profilePath(link) : null;
+      return { editor, box, inmail: !!inmail, title, profile };
+    };
+    const chats = editors.map(chatFor);
+    const lists = all.filter((el) => el.matches?.('.msg-s-message-list') && visible(el));
+    for (const list of lists) {
+      const boundary = list.closest('.msg-overlay-conversation-bubble, .msg-conversation-container, main');
+      const box = boundary || list.parentElement;
+      if (!chats.some((c) => c.box === box || (c.editor && box.contains(c.editor)))) {
+        let title = '';
+        for (let p = box, i = 0; p && !title && i < 8; p = p.parentElement, i++) {
+          title = txt(p, '.msg-entity-lockup__entity-title, .msg-overlay-bubble-header__title, [data-view-name="msg-overlay-conversation-bubble-header"] h2, button[aria-label*="Remove"] span, h2');
+          if (!title) {
+            const removeBtn = p.querySelector?.('button[aria-label^="Remove "]');
+            if (removeBtn) title = (removeBtn.getAttribute('aria-label') || '').replace(/^Remove\s+/i, '').trim();
+          }
+        }
+        if (!title) {
+          title = txt(box, '.msg-title-bar__title, .msg-conversation-topbar__title, a.msg-thread__link-to-profile, [data-view-name="msg-conversation-topbar"] a[href*="/in/"]');
+        }
+        chats.push({ editor: null, box, inmail: false, title, profile: null });
+      }
+    }
+    const normalize = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const byProfile = spec.chatProfile ? chats.filter((c) => c.inmail && c.profile === spec.chatProfile) : [];
+    const byName = spec.chatName ? chats.filter((c) => normalize(c.title) === normalize(spec.chatName)
+      && (!spec.chatProfile || !c.inmail)) : [];
+    const matches = byProfile.length ? byProfile : byName;
+    if ((spec.chatName || spec.chatProfile) && matches.length > 1) return { error: 'Several open conversations match this recipient; close the extras and retry' };
+    const chat = (spec.chatName || spec.chatProfile) ? matches[0] : chats.at(-1);
+    if (!chat) return null;
+    const { editor, box, title } = chat;
+    const list = box?.querySelector?.('.msg-s-message-list');
     let from = '';
     let date = '';
     let time = '';
     const messages = [];
-    for (const ev of box.querySelectorAll('.msg-s-message-list__event')) {
-      date = txt(ev, '.msg-s-message-list__time-heading') || date; // day heading sits inside the event
-      from = txt(ev, '.msg-s-message-group__name') || from;
-      time = txt(ev, '.msg-s-message-group__timestamp') || time;
-      const bodies = [...ev.querySelectorAll('.msg-s-event-listitem__body')].map((b) => b.innerText.trim());
-      const text = bodies.join('\n') || (ev.querySelector('.msg-s-event-listitem__attachment-item, img, a[download]') ? '[attachment]' : '');
-      if (text) messages.push({ from, date, time, text });
+    if (list) {
+      for (const ev of box.querySelectorAll('.msg-s-message-list__event')) {
+        date = txt(ev, '.msg-s-message-list__time-heading') || date; // day heading sits inside the event
+        from = txt(ev, '.msg-s-message-group__name') || from;
+        time = txt(ev, '.msg-s-message-group__timestamp') || time;
+        const bodies = [...ev.querySelectorAll('.msg-s-event-listitem__body')].map((b) => b.innerText.trim());
+        const text = bodies.join('\n') || (ev.querySelector('.msg-s-event-listitem__attachment-item, img, a[download]') ? '[attachment]' : '');
+        if (text) messages.push({ from, date, time, text });
+      }
     }
-    const send = [...box.querySelectorAll('button')].find((b) => visible(b) && /^send$/i.test(b.innerText.trim()) && !b.disabled);
-    // Header with the other person's name sits beside the list, a few levels up.
-    let title = '';
-    for (let p = box, i = 0; p && !title && i < 6; p = p.parentElement, i++) {
-      title = txt(p, '.msg-entity-lockup__entity-title, .msg-overlay-bubble-header__title, h2');
-    }
+    const send = editor ? [...box.querySelectorAll('button')].find((b) => visible(b) && /^send$/i.test(b.innerText.trim()) && !b.disabled) : null;
+    const attach = editor ? [...box.querySelectorAll('button')].find((b) => visible(b) && /^attach a file\b/i.test(name(b))) : null;
     return {
       title,
+      inmailDraft: chat.inmail,
+      profile: chat.profile || null,
       messages,
-      editor: center(editor),
-      editorText: editor.innerText.trim(),
-      formText: (editor.closest('form') || box).innerText, // composer incl. attachment chip
-      uploading: !!(editor.closest('form') || box).querySelector('[role=progressbar], progress'),
-      wheel: center(list),
-      atTop: list.scrollTop <= 0,
+      editor: editor ? center(editor) : null,
+      editorText: editor ? editor.innerText.trim() : '',
+      formText: editor ? (editor.closest('form') || box).innerText : (box?.innerText || ''),
+      uploading: editor ? !!(editor.closest('form') || box).querySelector('[role=progressbar], progress') : false,
+      wheel: list ? center(list) : (editor ? center(editor) : null),
+      atTop: list ? list.scrollTop <= 0 : true,
       send: send ? center(send) : null,
+      attach: attach ? center(attach) : null,
     };
   }
 
@@ -502,7 +570,7 @@ function pageFind(spec) {
     const main = document.querySelector('main') || document.body;
     const links = [...main.querySelectorAll('a[href*="/jobs/view/"]')];
     const idOf = (a) => a.href.match(/jobs\/view\/(\d+)/)?.[1];
-    if (!links.length) return /No jobs here/.test(main.innerText) ? [] : null;
+    if (!links.length) return /\b(?:No jobs here|No matches)\b/i.test(main.innerText) ? [] : null;
     const seen = new Set();
     return links.map((a) => {
       const id = idOf(a);
@@ -847,8 +915,31 @@ function pageFind(spec) {
     return { ...center(b), liked: b.getAttribute('aria-pressed') === 'true' || !/^like$/i.test(word) };
   }
 
+  if (spec.invitationNote) {
+    // Restrict an unscoped fallback to a recognizable invitation-note field;
+    // a generic visible textbox can be an unrelated messaging overlay.
+    const fields = all.filter((e) => visible(e) && e.matches('textarea, input[type=text], input:not([type]), [contenteditable=true], [role=textbox]')
+      && (spec.dialog || !e.closest('.msg-overlay-container, .msg-overlay-conversation-bubble, .msg-form')));
+    const isNote = (e) => /note|message/i.test([e.id, e.getAttribute('name'), e.getAttribute('aria-label'), e.getAttribute('placeholder')].filter(Boolean).join(' '));
+    const candidates = spec.dialog && fields.length === 1 ? fields : fields.filter(isNote);
+    if (candidates.length !== 1) return null;
+    const el = candidates[0];
+    el.scrollIntoView({ block: 'center' });
+    let send = null;
+    for (let p = el.parentElement; p && p !== document.body && !send; p = p.parentElement) {
+      const editors = fields.filter((field) => p.contains(field));
+      if (editors.length > 1) break;
+      const buttons = [...p.querySelectorAll('button,a,[role=button]')].filter((b) => visible(b) && /^(Send|Send invitation|Send now)$/i.test(name(b)));
+      if (buttons.length === 1 && !buttons[0].disabled && buttons[0].getAttribute('aria-disabled') !== 'true') send = buttons[0];
+    }
+    return { ...center(el), value: el.value ?? el.innerText ?? '', send: send ? center(send) : null };
+  }
+
   if (spec.field) {
-    const el = all.filter((e) => e.matches('textarea,input[type=text],input:not([type])') && visible(e)).at(-1);
+    const el = all.filter((e) => (
+      e.matches('textarea, input[type=text], input:not([type]), [contenteditable=true], [role=textbox]')
+      || isEditor(e)
+    ) && visible(e)).at(-1);
     if (!el) return null;
     el.scrollIntoView({ block: 'center' });
     const r = el.getBoundingClientRect();
@@ -984,6 +1075,7 @@ function pageFind(spec) {
 }
 
 async function find(target, spec) {
+  spec = { ...spec, accountMode: currentAction?.accountMode || 'standard' };
   const { result, exceptionDetails } = await cdp(target, 'Runtime.evaluate', {
     expression: `(${pageFind})(${JSON.stringify(spec)})`,
     returnByValue: true,
@@ -993,6 +1085,7 @@ async function find(target, spec) {
 }
 
 async function waitFor(target, spec, timeout, { enabled = false } = {}) {
+  spec = { ...spec, accountMode: currentAction?.accountMode || 'standard' };
   // 1. Fast path: check if element is already present
   const immediate = await find(target, spec);
   if (immediate && !(enabled && immediate.disabled)) return immediate;
@@ -1059,6 +1152,7 @@ async function waitFor(target, spec, timeout, { enabled = false } = {}) {
 }
 
 async function waitGone(target, spec, timeout) {
+  spec = { ...spec, accountMode: currentAction?.accountMode || 'standard' };
   // 1. Fast path: already gone
   if (!(await find(target, spec))) return;
 
@@ -1330,6 +1424,10 @@ async function linkedinTab() {
     const botTabs = (await chrome.tabs.query({ url: 'https://*.linkedin.com/*', windowId: botWindowId })).filter((t) => isLinkedin(t.url));
     if (botTabs.length) return attach((botTabs.find((t) => t.active) || botTabs[0]).id);
   }
+  // A worker reload can clear the stored window id while its bot group remains open.
+  // Prefer that group over unrelated LinkedIn tabs in the user's other windows.
+  const grouped = (await groupTabs()).filter((t) => isLinkedin(t.url));
+  if (grouped.length) return attach((grouped.find((t) => t.active) || grouped[0]).id);
   // Fall back: active LinkedIn tab in the last-focused window, then any LinkedIn tab.
   const [tab] = (await chrome.tabs.query({ url: 'https://*.linkedin.com/*', active: true, lastFocusedWindow: true }))
     .concat(await chrome.tabs.query({ url: 'https://*.linkedin.com/*', active: true }))
@@ -1374,7 +1472,11 @@ async function inTab(url, fn) {
     await assertSafe(target);
     return await fn(target);
   } catch (e) {
-    throw new Error(`${e.message} (tab ${target.tabId} left as is for inspection)`);
+    const wrapped = new Error(`${e.message} (tab ${target.tabId} left as is for inspection)`);
+    if (e.code) wrapped.code = e.code;
+    if (e.reason) wrapped.reason = e.reason;
+    if (e.ambiguous) wrapped.ambiguous = true;
+    throw wrapped;
   }
 }
 
@@ -1388,6 +1490,19 @@ function inComposer(fn) {
 }
 
 const normText = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+const scheduledTextMatches = (wanted, entry) => {
+  const actual = normText(entry?.text);
+  return !!wanted && !!actual && (actual.includes(wanted) || wanted.includes(actual));
+};
+
+// Once submission starts, an error cannot prove that LinkedIn did not act.
+async function submitAndVerify(fn) {
+  try { return await fn(); }
+  catch (e) {
+    if (e?.code === 'HALT') { e.ambiguous = true; throw e; }
+    throw new Error(`UNVERIFIED: ${e?.message || e}`);
+  }
+}
 
 function publish({ text, media = [], at }) {
   return inComposer(async (target) => {
@@ -1426,8 +1541,10 @@ function publish({ text, media = [], at }) {
     await runStep('submit', at ? 'Scheduling post...' : 'Publishing post...', at ? 80 : 90, async () => {
       const postBtn = await waitFor(target, { label: at ? 'Schedule' : 'Post', exact: true }, 5 * 60000, { enabled: true });
       await jitter(800, 1600);
-      await click(target, postBtn);
-      await waitGone(target, { editor: true }, 60000);
+      await submitAndVerify(async () => {
+        await click(target, postBtn);
+        await waitGone(target, { editor: true }, 60000);
+      });
     });
     if (!at) return { ok: true, postedAt: new Date().toISOString(), timings: { ...(currentAction?.timings || {}) } };
 
@@ -1441,7 +1558,7 @@ function publish({ text, media = [], at }) {
           await click(target, await waitFor(target, { label: 'Start a post' }, 30000));
           await openScheduled(target);
           const items = await find(target, { scheduled: true });
-          verified = Array.isArray(items) && items.some((e) => normText(e?.text).includes(want) || want.includes(normText(e?.text)));
+          verified = Array.isArray(items) && items.some((e) => scheduledTextMatches(want, e));
           await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000)).catch(() => {});
         } catch { /* retry until deadline */ }
       }
@@ -1494,16 +1611,18 @@ function deleteScheduled({ when }) {
     await click(target, dots);
     // Re-find right before each click: a closed menu must never turn into a click on another post.
     // Menu item "Delete post" and confirm button "Delete Post" match the same (case-insensitive) label.
-    await runStep('delete', 'Deleting post...', 75, async () => {
-      await click(target, await waitFor(target, { label: 'Delete post', exact: true }, 5000));
-      await sleep(800); // let the menu close so only the confirm dialog's button is left
-      await click(target, await waitFor(target, { label: 'Delete Post', exact: true }, 5000));
-      await sleep(2000);
-    });
-    await runStep('verify', 'Verifying post removal...', 95, async () => {
-      if ((await find(target, { scheduled: true })).some((p) => p.when === when)) {
-        throw new Error(`Post at "${when}" still listed after delete`);
-      }
+    await click(target, await waitFor(target, { label: 'Delete post', exact: true }, 5000));
+    const confirm = await waitFor(target, { dialog: true, label: 'Delete Post', exact: true }, 5000);
+    await submitAndVerify(async () => {
+      await runStep('delete', 'Deleting post...', 75, async () => {
+        await click(target, confirm);
+        await sleep(2000);
+      });
+      await runStep('verify', 'Verifying post removal...', 95, async () => {
+        const items = await find(target, { scheduled: true });
+        if (!Array.isArray(items)) throw new Error('Scheduled list could not be read after delete');
+        if (items.some((p) => p.when === when)) throw new Error(`Post at "${when}" still listed after delete`);
+      });
     });
     return { ok: true, deleted: when, timings: { ...(currentAction?.timings || {}) } };
   });
@@ -1588,6 +1707,21 @@ function getProfile({ profile, details }) {
   return inTab(profileUrl(profile), (target) => readProfile(target, { details }));
 }
 
+// Only the target's top-card actions can confirm an invitation; an unrelated
+// "Pending" elsewhere on the page is not evidence about this profile.
+async function invitationPending(target) {
+  const profile = await find(target, { profile: true });
+  return !!profile?.actions?.some((action) => /^(pending|withdraw)/i.test(action));
+}
+
+async function waitInvitationPending(target, timeout = 10000) {
+  for (const end = Date.now() + timeout; Date.now() < end; await sleep(500)) {
+    if (await invitationPending(target)) return;
+  }
+  await assertSafe(target);
+  throw new Error('Pending state not found on the target profile');
+}
+
 async function connectPerson({ profile, note }) {
   return inTab(profileUrl(profile), async (target) => {
     const p = await waitFor(target, { profile: true }, 20000);
@@ -1608,37 +1742,56 @@ async function connectPerson({ profile, note }) {
       if (p.top.some((l) => /·\s*1st|• 1st/.test(l))) return { status: 'already connected', name: p.name };
       throw new Error(`Connect not found for ${p.name}, neither on the profile nor under More`); // keeps tab open
     }
-    await click(target, btn);
-
-    // Either the invite dialog opens or LinkedIn sends right away.
-    let state = null;
-    for (const end = Date.now() + 10000; !state && Date.now() < end; await sleep(500)) {
-      if (await find(target, { dialog: true, label: ['Add a note', 'Send without a note', 'Send'], exact: true })) state = 'dialog';
-      else if (await find(target, { label: 'Pending' })) state = 'pending';
-    }
-    if (!state) throw new Error('Neither invite dialog nor Pending appeared after Connect');
+    // Connect can send immediately, so failure to observe its result is ambiguous.
+    const state = await submitAndVerify(async () => {
+      await click(target, btn);
+      for (const end = Date.now() + 10000; Date.now() < end; await sleep(500)) {
+        if (await find(target, { dialog: true, label: ['Add a note', 'Send without a note', 'Send invitation', 'Send'] })
+          || await find(target, { label: ['Add a note', 'Send without a note', 'Send invitation'] })) return 'dialog';
+        if (await invitationPending(target)) return 'pending';
+      }
+      throw new Error('Neither invite dialog nor Pending appeared after Connect');
+    });
     let noteSent = false;
     if (state === 'dialog') {
-      if (/email/i.test((await find(target, { dialog: true, text: true })).join(' '))) {
+      if (/email/i.test(((await find(target, { dialog: true, text: true })) || []).join(' '))) {
         await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000));
         throw new Error('LinkedIn requires their email to connect');
       }
       if (note) {
-        await click(target, await waitFor(target, { dialog: true, label: 'Add a note', exact: true }, 5000));
-        const field = await waitFor(target, { dialog: true, field: true }, 5000).catch(() => null);
+        const addBtn = (await waitFor(target, { dialog: true, label: ['Add a note', 'Add note'], exact: true }, 5000).catch(() => null))
+          || (await waitFor(target, { label: ['Add a note', 'Add note'], exact: true }, 3000).catch(() => null));
+        if (addBtn) await click(target, addBtn);
+        const field = (await waitFor(target, { dialog: true, invitationNote: true }, 5000).catch(() => null))
+          || (await waitFor(target, { invitationNote: true }, 3000).catch(() => null));
         if (!field) {
-          await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000));
+          await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000)).catch(() => {});
           throw new Error('No note field (free personalized-note limit used?). Nothing sent; retry without note.');
         }
+        const noteText = note.replace(/\s*\n\s*/g, ' ');
+        if (normText(field.value)) throw new Error('Invitation note already has a draft; not overwriting it');
         await click(target, field);
-        await typeText(target, note.replace(/\s*\n\s*/g, ' '));
-        await click(target, await waitFor(target, { dialog: true, label: ['Send', 'Send invitation'], exact: true }, 5000, { enabled: true }));
+        await typeText(target, noteText);
+        let entered;
+        for (const end = Date.now() + 5000; Date.now() < end; await sleep(250)) {
+          entered = (await find(target, { dialog: true, invitationNote: true })) || (await find(target, { invitationNote: true }));
+          if (entered?.send) break;
+        }
+        if (!entered || normText(entered.value) !== normText(noteText)) throw new Error('Invitation note was not entered correctly; nothing sent');
+        if (!entered.send) throw new Error('Invitation Send button not found or disabled; nothing sent');
+        await submitAndVerify(async () => {
+          await click(target, entered.send);
+          await waitInvitationPending(target);
+        });
         noteSent = true;
       } else {
-        await click(target, await waitFor(target, { dialog: true, label: ['Send without a note', 'Send'], exact: true }, 5000, { enabled: true }));
+        const sendBtn = await waitFor(target, { dialog: true, label: ['Send without a note', 'Send'], exact: true }, 5000, { enabled: true });
+        await submitAndVerify(async () => {
+          await click(target, sendBtn);
+          await waitInvitationPending(target);
+        });
       }
     }
-    await waitFor(target, { label: 'Pending' }, 10000);
     return { status: 'invited', name: p.name, noteSent };
   });
 }
@@ -1743,14 +1896,16 @@ const ACTIONABLE = new Set(['reply', 'mention', 'comment']);
 function listNotifications({ limit = 30, actionableOnly = false }) {
   return inTab('https://www.linkedin.com/notifications/', async (target) => {
     const seen = new Map();
-    for (let stable = 0; seen.size < limit && stable < 2; ) {
+    for (let stable = 0; stable < 2; ) {
       const before = seen.size;
       for (const n of await find(target, { notifications: true })) {
         const key = `${n.text}|${n.time}`;
         if (!seen.has(key)) seen.set(key, n);
       }
       stable = seen.size === before ? stable + 1 : 0;
-      if (seen.size < limit) await wheel(target, { x: rand(500, 800), y: rand(300, 500) }, rand(600, 1000));
+      const matching = actionableOnly ? [...seen.values()].filter((n) => ACTIONABLE.has(n.kind)).length : seen.size;
+      if (matching >= limit || stable >= 2) break;
+      await wheel(target, { x: rand(500, 800), y: rand(300, 500) }, rand(600, 1000));
     }
     return [...seen.values()].filter((n) => !actionableOnly || ACTIONABLE.has(n.kind)).slice(0, limit);
   });
@@ -1786,10 +1941,13 @@ async function findInvitation(target, profile, label) {
 function respondInvitation({ profile, action }) {
   const label = action === 'accept' ? 'Accept' : 'Ignore';
   return inTab(INVITES_URL('received'), async (target) => {
-    await click(target, await findInvitation(target, profileUrl(profile), label));
-    await sleep(2000);
-    if (await find(target, { invitationAction: { profile: profileUrl(profile), label } })) throw new Error(`${label} did not take effect`);
-    return { status: action === 'accept' ? 'accepted' : 'ignored', profile };
+    const button = await findInvitation(target, profileUrl(profile), label);
+    return submitAndVerify(async () => {
+      await click(target, button);
+      await sleep(2000);
+      if (await find(target, { invitationAction: { profile: profileUrl(profile), label } })) throw new Error(`${label} did not take effect`);
+      return { status: action === 'accept' ? 'accepted' : 'ignored', profile };
+    });
   });
 }
 
@@ -1831,14 +1989,15 @@ async function wheel(target, { x, y }, deltaY) {
 
 // Wheel the conversation list, collecting items as they render (scrolled-past ones get emptied again),
 // until `limit` are collected or nothing new shows up.
-async function loadConversations(target, limit) {
+async function loadConversations(target, limit, unreadOnly = false) {
   const seen = new Map();
   let res = await waitFor(target, { conversations: true }, 20000);
   for (let stable = 0; ; ) {
     const before = seen.size;
     for (const c of res.items) if (!seen.has(c.name + c.time)) seen.set(c.name + c.time, c);
     stable = seen.size === before ? stable + 1 : 0;
-    if (seen.size >= limit || stable >= 2 || !res.wheel) break;
+    const matching = unreadOnly ? [...seen.values()].filter((c) => c.unread).length : seen.size;
+    if (matching >= limit || stable >= 2 || !res.wheel) break;
     await wheel(target, res.wheel, rand(500, 900));
     res = (await find(target, { conversations: true })) || { items: [], wheel: null };
   }
@@ -1847,7 +2006,7 @@ async function loadConversations(target, limit) {
 
 function listConversations({ limit = 20, unreadOnly = false }) {
   return inTab(MESSAGING_URL, async (target) => {
-    const items = await loadConversations(target, limit);
+    const items = await loadConversations(target, limit, unreadOnly);
     return items.filter((c) => !unreadOnly || c.unread).slice(0, limit);
   });
 }
@@ -1863,23 +2022,28 @@ async function openChat(target, { name, profile }) {
     await click(target, btn);
   } else {
     let hit = null;
-    for (let tries = 0, prev = -1; !hit && tries < 15; tries++) {
+    const seen = new Set();
+    for (let tries = 0, stable = 0; !hit && tries < 15 && stable < 2; tries++) {
       hit = await find(target, { conversation: name });
       if (hit?.error) throw new Error(hit.error);
       if (hit) break;
       const { items, wheel: w } = await waitFor(target, { conversations: true }, 20000);
-      if (items.length === prev || !w) break;
-      prev = items.length;
+      const before = seen.size;
+      for (const item of items) seen.add(`${item.name}\u0000${item.time}`);
+      stable = seen.size === before ? stable + 1 : 0;
+      if (!w || stable >= 2) break;
       await wheel(target, w, rand(500, 900));
     }
     if (!hit) throw new Error(`No conversation named "${name}". Use the person's profile URL instead.`);
     await click(target, hit);
   }
   // /messaging/ auto-opens the latest chat; never act until the header shows the right person.
+  const chatSpec = { chat: true, chatName: expected, ...(profile && { chatProfile: new URL(profileUrl(profile)).pathname }) };
   const end = Date.now() + 15000;
   while (Date.now() < end) {
-    const chat = await find(target, { chat: true });
-    if (chat && chat.title.toLowerCase().includes(expected.toLowerCase())) return chat;
+    const chat = await find(target, chatSpec);
+    if (chat?.error) throw new Error(chat.error);
+    if (chat && chat.title.replace(/\s+/g, ' ').trim().toLowerCase() === expected.replace(/\s+/g, ' ').trim().toLowerCase()) return { ...chat, chatSpec };
     await sleep(500);
   }
   throw new Error(`Chat with "${expected}" did not open`);
@@ -1893,25 +2057,29 @@ const chatUrl = ({ name, profile }) => {
 function readConversation({ name, profile, limit = 30 }) {
   return inTab(chatUrl({ name, profile }), async (target) => {
     let chat = await openChat(target, { name, profile });
+    if (chat.inmailDraft) return { messages: [], inmailDraft: true };
     // Older messages load when scrolling up.
     for (let stable = 0; chat.messages.length < limit && !chat.atTop && stable < 2; ) {
       await wheel(target, chat.wheel, -rand(500, 900));
-      const next = await find(target, { chat: true });
+      const next = await find(target, chat.chatSpec);
+      if (!next) throw new Error('Conversation disappeared while reading');
       stable = next.messages.length === chat.messages.length ? stable + 1 : 0;
-      chat = next;
+      chat = { ...next, chatSpec: chat.chatSpec };
     }
     return { messages: chat.messages.slice(-limit) };
   });
 }
 
 // Attaches a local file via the composer's paperclip; waits until its chip shows and the upload is done.
-async function attachToChat(target, file) {
+async function attachToChat(target, file, chatSpec) {
   await cdp(target, 'Page.enable');
   await cdp(target, 'DOM.enable');
   await cdp(target, 'Page.setInterceptFileChooserDialog', { enabled: true });
   try {
+    const chat = await find(target, chatSpec);
+    if (!chat?.attach) throw new Error('Attachment button not found in the recipient conversation');
     const chooser = nextEvent(target, 'Page.fileChooserOpened', 10000);
-    await click(target, await waitFor(target, { label: 'Attach a file' }, 15000));
+    await click(target, chat.attach);
     const opened = await chooser;
     await cdp(target, 'DOM.setFileInputFiles', { files: [file], backendNodeId: opened.backendNodeId });
   } finally {
@@ -1920,7 +2088,7 @@ async function attachToChat(target, file) {
   const base = file.split('/').pop();
   const end = Date.now() + 2 * 60000;
   while (Date.now() < end) {
-    const c = await find(target, { chat: true });
+    const c = await find(target, chatSpec);
     if (c?.formText.includes(base) && !c.uploading) return;
     await sleep(500);
   }
@@ -1933,24 +2101,42 @@ function sendMessage({ name, profile, text, attachment }) {
     if (chat.editorText) throw new Error('Chat box already has a draft; not overwriting it');
     if (attachment) {
       // Fails before any text is typed, so nothing is ever sent without the file.
-      await attachToChat(target, attachment).catch((e) => { throw new Error(`Attachment failed, nothing sent: ${e.message}`); });
+      await attachToChat(target, attachment, chat.chatSpec).catch((e) => { throw new Error(`Attachment failed, nothing sent: ${e.message}`); });
     }
-    await click(target, attachment ? (await find(target, { chat: true })).editor : chat.editor);
+    const editorChat = await find(target, chat.chatSpec);
+    if (editorChat?.error) throw new Error(editorChat.error);
+    if (!editorChat) throw new Error('Recipient conversation disappeared; nothing sent');
+    if (editorChat.editorText) throw new Error('Chat box already has a draft; not overwriting it');
+    await click(target, editorChat.editor);
     await typeText(target, text, { shiftNewlines: true });
     await jitter(600, 1400);
-    const ready = await find(target, { chat: true });
-    if (ready.send) await click(target, ready.send);
-    else await pressEnter(target); // "Press Enter to Send" mode has no Send button
-    // Sent = editor emptied and the last message is ours.
-    const probe = text.replace(/\s+/g, ' ').trim().slice(0, 40);
-    const end = Date.now() + 15000;
-    while (Date.now() < end) {
-      const c = await find(target, { chat: true });
-      const last = c?.messages.at(-1);
-      if (c && !c.editorText && last?.text.replace(/\s+/g, ' ').includes(probe)) return { status: 'sent', to: name || profile };
-      await sleep(500);
-    }
-    throw new Error('Message not confirmed as sent');
+    const ready = await find(target, chat.chatSpec);
+    if (ready?.error) throw new Error(ready.error);
+    if (!ready) throw new Error('Recipient conversation disappeared; nothing sent');
+    if (normText(ready.editorText) !== normText(text)) throw new Error('Message text does not match the recipient composer; nothing sent');
+    if (ready.inmailDraft && !ready.send) throw new Error('InMail Send button is unavailable or disabled; nothing sent');
+    return submitAndVerify(async () => {
+      const wasInmail = !!ready.inmailDraft;
+      if (ready.send) await click(target, ready.send);
+      else await pressEnter(target); // "Press Enter to Send" mode has no Send button
+      const probe = text.replace(/\s+/g, ' ').trim().slice(0, 40);
+      const end = Date.now() + 15000;
+      while (Date.now() < end) {
+        await assertSafe(target);
+        let c = await find(target, chat.chatSpec);
+        if (!c && wasInmail && chat.chatSpec?.chatName) {
+          c = await find(target, { chat: true, chatName: chat.chatSpec.chatName });
+        }
+        const last = c?.messages.at(-1);
+        if (c && !c.editorText && last?.text.replace(/\s+/g, ' ').includes(probe)) return { status: 'sent', to: name || profile };
+        if (wasInmail && !c && chat.chatSpec?.chatName) {
+          const listHit = await find(target, { conversation: chat.chatSpec.chatName });
+          if (listHit) return { status: 'sent', to: name || profile };
+        }
+        await sleep(500);
+      }
+      throw new Error('Message not confirmed as sent');
+    });
   });
 }
 
@@ -2100,8 +2286,10 @@ function commentPost({ post, text }) {
     if (!ready.submit) throw new Error('Comment button not found or disabled');
     const before = await commentIds(target);
     await jitter(600, 1400);
-    await click(target, ready.submit);
-    return { status: 'commented', id: await confirmMyComment(target, me, text, before) };
+    return submitAndVerify(async () => {
+      await click(target, ready.submit);
+      return { status: 'commented', id: await confirmMyComment(target, me, text, before) };
+    });
   });
 }
 
@@ -2127,8 +2315,10 @@ function replyComment({ post, commentId, text }) {
     if (!ready.submit) throw new Error('Reply button not found or disabled');
     const before = await commentIds(target);
     await jitter(600, 1400);
-    await click(target, ready.submit);
-    return { status: 'replied', id: await confirmMyComment(target, me, text, before) };
+    return submitAndVerify(async () => {
+      await click(target, ready.submit);
+      return { status: 'replied', id: await confirmMyComment(target, me, text, before) };
+    });
   });
 }
 
@@ -2144,13 +2334,14 @@ function likeComment({ post, commentId }) {
     if (!btn) throw (await postProblem(target, 'liking')) || new Error(`Like button of comment ${commentId} not found on the post (comment deleted, or thread re-rendered after a reply: like BEFORE replying)`);
     if (btn.liked) return { status: 'already_liked', id: commentId };
     await jitter(600, 1400);
-    await click(target, btn);
-    for (let i = 0; i < 4; i++) {
-      await sleep(rand(500, 900));
-      if ((await find(target, { commentLike: commentId }))?.liked) return { status: 'liked', id: commentId };
-    }
-    // Ends in "timed out" so the server queue records `unverified` (may have happened), not `failed`.
-    throw new Error('Like state did not change after the click; timed out');
+    return submitAndVerify(async () => {
+      await click(target, btn);
+      for (let i = 0; i < 4; i++) {
+        await sleep(rand(500, 900));
+        if ((await find(target, { commentLike: commentId }))?.liked) return { status: 'liked', id: commentId };
+      }
+      throw new Error('Like state did not change after the click');
+    });
   });
 }
 

@@ -56,6 +56,7 @@ const shouldReload = (msg) => msg?.type === 'reload';
 function errorReply(id, e) {
   const r = { id, error: String(e?.message || e) };
   if (e?.code === 'HALT') { r.code = 'HALT'; r.reason = e.reason; }
+  if (e?.ambiguous) r.ambiguous = true;
   return r;
 }
 

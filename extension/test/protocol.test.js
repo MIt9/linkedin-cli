@@ -67,6 +67,7 @@ test('resume clears halt state', () => {
 
 test('HALT errors reply with code and reason; others stay plain', () => {
   assert.deepStrictEqual(errorReply(7, haltError('captcha')), { id: 7, error: 'HALT: captcha', code: 'HALT', reason: 'captcha' });
+  assert.deepStrictEqual(errorReply(7, Object.assign(haltError('captcha'), { ambiguous: true })), { id: 7, error: 'HALT: captcha', code: 'HALT', reason: 'captcha', ambiguous: true });
   assert.deepStrictEqual(errorReply(8, new Error('boom')), { id: 8, error: 'boom' });
   assert.deepStrictEqual(errorReply(9, 'str'), { id: 9, error: 'str' });
 });

@@ -97,14 +97,14 @@ export const DEFS: Record<string, Def> = {
   },
   "message read": {
     tool: "readConversation", d: "Read the message history of one conversation.", fx: "read", notes: "Give exactly one of --name or --profile.",
-    out: "{ messages: [{ from, date, time, text }] }, oldest first, the last --limit messages.", ex: [`${L} message read --name "Jane Doe" --limit 10`],
-    opts: { name: S("Exact conversation name from 'message list'."), profile: S("Profile URL of a 1st-degree connection (opens the chat via the Message button)."), limit: N(1, 200, "How many last messages to return.", 30) },
+    out: "{ messages: [{ from, date, time, text }] }, oldest first, the last --limit messages. A new InMail composer returns { messages: [], inmailDraft: true }; this does not prove there is no earlier conversation.", ex: [`${L} message read --name "Jane Doe" --limit 10`],
+    opts: { name: S("Exact conversation name from 'message list'."), profile: S("Profile URL (opens the chat or Premium InMail composer via the Message button)."), limit: N(1, 200, "How many last messages to return.", 30) },
   },
   "message send": {
-    tool: "sendMessage", d: "Send a message to an existing conversation (by name) or to a 1st-degree connection (by profile).", fx: "outward",
-    notes: outward("Give exactly one of --name or --profile. Text max 8000 chars. The chat header is verified against the recipient before typing. Attachment: a regular file, 1 byte to 20 MB; if it cannot be attached, nothing is sent."),
+    tool: "sendMessage", d: "Send a message to an existing conversation (by name) or via a profile's Message button, including Premium InMail when available.", fx: "outward",
+    notes: outward("Give exactly one of --name or --profile. Text max 8000 chars. The recipient is verified before typing. Premium InMail may consume a credit. Attachment: a regular file, 1 byte to 20 MB; if it cannot be attached, nothing is sent."),
     out: "Preview, or the send result.", ex: [`${L} message send --name "Jane Doe" --text "Hi!"`, `${L} message send --profile https://www.linkedin.com/in/some-slug/ --text "CV attached" --attachment ~/cv.pdf --confirm`],
-    opts: { name: S("Exact conversation name from 'message list'."), profile: S("Profile URL of a 1st-degree connection."), text: S("Message text, 1-8000 chars; newlines kept as line breaks."), attachment: S("Absolute local path of a file to attach (1 byte - 20 MB), e.g. a PDF resume.") }, req: ["text"],
+    opts: { name: S("Exact conversation name from 'message list'."), profile: S("Profile URL; Premium may offer InMail to people outside your network."), text: S("Message text, 1-8000 chars; newlines kept as line breaks."), attachment: S("Absolute local path of a file to attach (1 byte - 20 MB), e.g. a PDF resume.") }, req: ["text"],
   },
   "comment list": {
     tool: "getComments", pos: "post", posd: "Post URL containing urn:li:activity:..., e.g. from 'post list'.", d: "Read all comments of any post (yours or others), with collapsed replies expanded.", fx: "read",
@@ -232,9 +232,9 @@ export const SERVICE_DEFS: Record<string, Meta> = {
   "service run": { d: "Run the service in the foreground (used internally by 'service start').", fx: "local", out: "Runs until SIGTERM/SIGINT.", ex: [`${L} service run`] },
 };
 
-const CK = "Keys: port (integer 1024-65535), update_url (https:// base of latest.json; http only for localhost).";
-SERVICE_DEFS["config get"] = { d: "Show the effective configuration and where each value comes from.", fx: "read", out: "{ port: { value, source: env|config|default }, update_url: { value, source } }.", ex: [`${L} config get`, `${L} config get port`], notes: `Usage: ${L} config get [key]. ${CK} Precedence: env LINKEDIN_CLI_PORT > ~/.linkedin-cli/config.json > default 47851; update_url: env LINKEDIN_CLI_UPDATE_URL > config.json > default https://github.com/MIt9/linkedin-cli/releases/latest/download.` };
-SERVICE_DEFS["config set"] = { d: "Persist a setting in ~/.linkedin-cli/config.json.", fx: "local", out: "The effective configuration (as config get) after the change.", ex: [`${L} config set port 50123`, `${L} config set update_url https://example.com/linkedin-cli`], notes: `Usage: ${L} config set <key> <value>. ${CK} Invalid key or value is USAGE (exit 2). Restart the service and enter ws://127.0.0.1:<port>/ext in the extension popup afterwards.` };
+const CK = "Keys: port (integer 1024-65535), update_url (https:// base of latest.json; http only for localhost), account_mode (standard|premium).";
+SERVICE_DEFS["config get"] = { d: "Show the effective configuration and where each value comes from.", fx: "read", out: "{ port: { value, source: env|config|default }, update_url: { value, source }, account_mode: { value: standard|premium, source: config|default } }.", ex: [`${L} config get`, `${L} config get account_mode`], notes: `Usage: ${L} config get [key]. ${CK} Precedence: env LINKEDIN_CLI_PORT > ~/.linkedin-cli/config.json > default 47851; update_url: env LINKEDIN_CLI_UPDATE_URL > config.json > default https://github.com/MIt9/linkedin-cli/releases/latest/download. account_mode defaults to standard.` };
+SERVICE_DEFS["config set"] = { d: "Persist a setting in ~/.linkedin-cli/config.json.", fx: "local", out: "The effective configuration (as config get) after the change.", ex: [`${L} config set port 50123`, `${L} config set account_mode premium`, `${L} config set update_url https://example.com/linkedin-cli`], notes: `Usage: ${L} config set <key> <value>. ${CK} Invalid key or value is USAGE (exit 2). A port change requires a service restart and the same port in the extension popup. account_mode applies to new actions without a restart.` };
 SERVICE_DEFS["config unset"] = { d: "Remove a setting from config.json (back to the default).", fx: "local", out: "The effective configuration (as config get) after the change.", ex: [`${L} config unset port`], notes: `Usage: ${L} config unset <key>. ${CK}` };
 
 const BIN = "State dir is ~/.linkedin-cli (LINKEDIN_CLI_DIR).";
@@ -261,7 +261,7 @@ SERVICE_DEFS.update = {
 
 export const GROUP_DESC: Record<string, string> = {
   service: "Control the local background service (queue, budget, link to the Chrome extension).",
-  config: "Persistent CLI settings (service port, update_url).",
+  config: "Persistent CLI settings (service port, update URL, account mode).",
   extension: "Install the bundled Chrome extension into a stable folder.",
   doctor: "Check that everything is installed and connected.",
   update: "Update the binary and extension from the release source.",
@@ -297,6 +297,7 @@ export function parseOptions(def: Def) {
   const opts: Record<string, any> = {};
   for (const [f, o] of Object.entries(def.opts ?? {})) opts[f] = { type: o.k === "b" ? "boolean" : "string", ...(o.k === "m" || o.k === "mn" ? { multiple: true } : {}) };
   if (hasConfirm(def)) opts.confirm = { type: "boolean" };
+  if (def.tool || def.pick || def.method === "enqueue") opts["account-mode"] = { type: "string" };
   return opts;
 }
 
@@ -320,14 +321,16 @@ export function build(def: Def, values: Record<string, any>, positionals: string
   }
   if (def.pos) args[def.pos === "tool" || def.pos === "id" ? "_pos" : def.pos] = def.posNum ? num(def.pos, positionals[0]!, { k: "n", d: "" }) : positionals[0];
   const confirm = !!values.confirm;
+  const accountMode = values["account-mode"];
+  if (accountMode !== undefined && accountMode !== "standard" && accountMode !== "premium") usage("--account-mode must be standard or premium");
   if (def.method === "enqueue") {
     let a: unknown = {};
     try { a = values.args === undefined ? {} : JSON.parse(values.args); } catch { usage("--args must be valid JSON"); }
-    return { method: "enqueue", params: { tool: args._pos, args: a, notBefore: values["not-before"], key: values.key, confirm } };
+    return { method: "enqueue", params: { tool: args._pos, args: a, notBefore: values["not-before"], key: values.key, confirm, ...(accountMode && { accountMode }) } };
   }
   if (def.method === "queue") return { method: "queue", params: { action: def.qaction, id: args._pos, status: args.status, limit: args.limit } };
   const final = def.fix ? def.fix(args) : args;
-  return { method: "call", params: { tool: def.pick?.(final) ?? def.tool, args: final, confirm } };
+  return { method: "call", params: { tool: def.pick?.(final) ?? def.tool, args: final, confirm, ...(accountMode && { accountMode }) } };
 }
 
 // ---- Help data (derived from the same table) ----
@@ -349,6 +352,7 @@ export function spec(key: string): Spec {
   const options: Record<string, OptSpec> = {};
   for (const [f, o] of Object.entries(def.opts ?? {})) options[f] = optSpec(o, !!def.req?.includes(f));
   if (hasConfirm(def)) options.confirm = { type: "boolean", required: false, repeatable: false, description: "Actually perform the action. Without it only a preview is returned." };
+  if (def.tool || def.pick || def.method === "enqueue") options["account-mode"] = { type: "enum", required: false, repeatable: false, description: "Override the configured LinkedIn account mode for this action.", values: ["standard", "premium"] };
   return {
     description: def.d, sideEffect: def.fx, notes: def.notes, output: def.out, examples: def.ex, ...(def.alias && { aliases: def.alias }),
     ...(def.pos && { positional: { name: def.pos.toUpperCase(), ...optSpec({ k: def.posNum ? "n" : "s", d: def.posd ?? "" }, true) } }), options,

@@ -88,3 +88,20 @@ describe("COMMANDS.md parity with fake extension", () => {
     expect(ext.calls.length).toBe(before);
   });
 });
+
+test("every LinkedIn command carries its explicit Premium mode to the extension", async () => {
+  const svc = await startSvc();
+  const ext = await fakeExt(svc, { handler: () => ({ ok: true, verified: true }) });
+  try {
+    for (const [argv, tool, args] of table) {
+      const before = ext.calls.length;
+      const r = await svc.run(...argv, "--account-mode", "premium");
+      expect(r.code, argv.join(" ")).toBe(0);
+      expect(ext.calls.length, argv.join(" ")).toBe(before + 1);
+      expect(ext.calls.at(-1)).toMatchObject({ tool, args: { ...args, __accountMode: "premium" } });
+    }
+  } finally {
+    ext.close();
+    await svc.stop();
+  }
+}, 60_000);

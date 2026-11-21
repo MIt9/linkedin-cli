@@ -13,11 +13,12 @@ export const validPort = (n: unknown): n is number => Number.isInteger(n) && (n 
 
 const stateDir = () => process.env.LINKEDIN_CLI_DIR || DEFAULT_STATE_DIR;
 const configFile = (dir: string) => join(dir, "config.json");
-type FileCfg = { port?: number; update_url?: string };
+export type AccountMode = "standard" | "premium";
+type FileCfg = { port?: number; update_url?: string; account_mode?: AccountMode };
 const readFileCfg = (dir: string): FileCfg => {
   try {
     const j = JSON.parse(readFileSync(configFile(dir), "utf8"));
-    return { ...(validPort(j?.port) && { port: j.port }), ...(typeof j?.update_url === "string" && j.update_url && { update_url: j.update_url }) };
+    return { ...(validPort(j?.port) && { port: j.port }), ...(typeof j?.update_url === "string" && j.update_url && { update_url: j.update_url }), ...((j?.account_mode === "standard" || j?.account_mode === "premium") && { account_mode: j.account_mode }) };
   } catch { return {}; }
 };
 
@@ -43,13 +44,17 @@ export function portSource(dir = stateDir()): { value: number; source: "env" | "
   return file ? { value: file, source: "config" } : { value: DEFAULT_PORT, source: "default" };
 }
 export const loadCfg = (): Cfg => { const dir = stateDir(); return { dir, port: portSource(dir).value }; };
+export const accountModeSource = (dir = stateDir()): { value: AccountMode; source: "config" | "default" } => {
+  const value = readFileCfg(dir).account_mode;
+  return value ? { value, source: "config" } : { value: "standard", source: "default" };
+};
 
 // `linkedin config get|set|unset`: local file only, never talks to the service.
 export function configCommand(cmd: string, args: string[]): unknown {
   const usage = (m: string): never => { throw new CliError("USAGE", m); };
   const dir = stateDir();
-  const key = (k?: string) => { if (k !== "port" && k !== "update_url") usage(`Unknown config key "${k ?? ""}". Only: port, update_url`); };
-  const view = () => ({ port: portSource(dir), update_url: updateUrlSource(dir) });
+  const key = (k?: string) => { if (k !== "port" && k !== "update_url" && k !== "account_mode") usage(`Unknown config key "${k ?? ""}". Only: port, update_url, account_mode`); };
+  const view = () => ({ port: portSource(dir), update_url: updateUrlSource(dir), account_mode: accountModeSource(dir) });
   const write = (patch: FileCfg, drop?: keyof FileCfg) => {
     const next: FileCfg = { ...readFileCfg(dir), ...patch };
     if (drop) delete next[drop];
@@ -65,6 +70,10 @@ export function configCommand(cmd: string, args: string[]): unknown {
     if (args.length !== 2) usage("Usage: linkedin config set <key> <value>");
     key(args[0]);
     if (args[0] === "update_url") write({ update_url: checkUpdateUrl(args[1]!) });
+    else if (args[0] === "account_mode") {
+      if (args[1] !== "standard" && args[1] !== "premium") usage("account_mode must be standard or premium");
+      write({ account_mode: args[1] as AccountMode });
+    }
     else {
       const n = /^\d+$/.test(args[1]!) ? Number(args[1]) : NaN;
       if (!validPort(n)) usage("port must be an integer 1024..65535");

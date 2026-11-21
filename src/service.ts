@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { compatible, VERSION, type Cfg } from "./config";
+import { accountModeSource, compatible, VERSION, type Cfg } from "./config";
 import { openDb } from "./db";
 import { pinnedId } from "./ext";
 import { OWN_HEADER, portInUse } from "./client";
@@ -14,7 +14,7 @@ import { prepare, verifyScheduled } from "./validate";
 
 const HOUR = 36e5, DAY = 864e5, INVITE_LIMIT = 20;
 const isHaltText = (e?: string) => /^(Halted since|STOPPED\.)/.test(e || "");
-const isAmbiguous = (e?: string) => /^(Extension (disconnected|reconnected)|Service stopped)|timed out$/.test(e || "");
+const isAmbiguous = (e?: string) => /^(UNVERIFIED:|Extension (disconnected|reconnected)|Service stopped)|timed out(?:\s*\(tab \d+ left as is for inspection\))?$/.test(e || "");
 const envNum = (k: string, d: number) => (process.env[k] === undefined ? d : Number(process.env[k]));
 
 // Single owner of the state dir: pidfile (stale pid is replaced). The listening port is the final lock.
@@ -150,7 +150,7 @@ export async function startService(cfg: Cfg) {
       }
       return p.resolve(res);
     }
-    p.reject(Object.assign(new Error(String(msg.error)), msg.code === "HALT" ? { halt: String(msg.reason || msg.error) } : {}));
+    p.reject(Object.assign(new Error(String(msg.error)), msg.code === "HALT" ? { halt: String(msg.reason || msg.error), ambiguous: msg.ambiguous === true } : {}));
   }
 
   // ---- worker: ONE job at a time, so the browser never runs two things at once ----
@@ -193,7 +193,7 @@ export async function startService(cfg: Cfg) {
       }
     } catch (e: any) {
       const text = String(e.message);
-      if (e.halt || isHaltText(text)) out = { error: isHaltText(text) ? text : `STOPPED. ${e.halt}`, halt: true, reason: e.halt ?? text };
+      if (e.halt || isHaltText(text)) out = { error: isHaltText(text) ? text : `STOPPED. ${e.halt}`, halt: true, reason: e.halt ?? text, ambiguous: e.ambiguous === true };
       else out = { error: text, ambiguous: isAmbiguous(text) };
       if (READ_ONLY.has(job.tool) && /timed out$/.test(text))
         out.error = `${text} after ${Math.round((Date.now() - t0) / 1000)}s: the extension gave no answer (stuck tab or changed page). Read-only, safe to retry; if it repeats run \`linkedin doctor\` and reload the extension.`;
@@ -267,9 +267,13 @@ export async function startService(cfg: Cfg) {
     hint: "Nothing was sent. Re-run the same command with --confirm to execute.",
   });
 
-  function checkAction(tool: string, args: any) {
+  function checkAction(tool: string, args: any, requestedMode?: unknown) {
     if (typeof tool !== "string" || !HANDLERS.has(tool)) fail("INVALID", `Unknown action "${tool}". Known: ${[...HANDLERS].join(", ")}`);
-    return prepare(tool, args ?? {});
+    if (requestedMode !== undefined && requestedMode !== "standard" && requestedMode !== "premium") fail("INVALID", "accountMode must be standard or premium");
+    if (args && Object.hasOwn(args, "__accountMode")) fail("INVALID", "__accountMode is reserved");
+    const prepared = prepare(tool, args ?? {});
+    const mode = requestedMode ?? accountModeSource(cfg.dir).value;
+    return mode === "premium" ? { ...prepared, __accountMode: mode } : prepared;
   }
 
   const rpcs: Record<string, (p: any) => any> = {
@@ -278,7 +282,7 @@ export async function startService(cfg: Cfg) {
       extensionPinned: !!pinned, expectedExtensionId: pinned, match: !!ext && extOk, connected: !!ext, halted, queue: q.counts(), budget: budgetInfo(), error: null,
     }),
     async call(p) {
-      const args = checkAction(p.tool, p.args);
+      const args = checkAction(p.tool, p.args, p.accountMode);
       if (needsConfirm(p.tool) && !p.confirm) return preview(p.tool, args);
       assertNotHalted();
       assertReady();
@@ -287,7 +291,7 @@ export async function startService(cfg: Cfg) {
       return runSync(p.tool, args, p.tool === "likeComment" ? `like:${args.commentId}` : p.key);
     },
     enqueue(p) {
-      const args = checkAction(p.tool, p.args);
+      const args = checkAction(p.tool, p.args, p.accountMode);
       let notBefore: number | undefined;
       if (p.notBefore !== undefined) {
         notBefore = typeof p.notBefore === "string" && !/^\d+$/.test(p.notBefore) ? Date.parse(p.notBefore) : Number(p.notBefore);
@@ -352,7 +356,7 @@ export async function startService(cfg: Cfg) {
               try { controller.enqueue(enc.encode(JSON.stringify(obj) + "\n")); } catch {}
             };
             try {
-              const args = checkAction(params.tool, params.args);
+              const args = checkAction(params.tool, params.args, params.accountMode);
               if (needsConfirm(params.tool) && !params.confirm) {
                 sendLine({ ok: true, result: preview(params.tool, args) });
                 return;

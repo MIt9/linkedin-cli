@@ -67,7 +67,7 @@ export async function fakeExt(svc: { port: number; cfg: { dir: string; port: num
     if (msg.type === "ping") return ws.send('{"type":"pong"}');
     if (msg.id === undefined) return;
     calls.push(msg);
-    try { ws.send(JSON.stringify({ id: msg.id, result: await handler(msg.tool, msg.args) })); } catch (err: any) { ws.send(JSON.stringify({ id: msg.id, error: err.message, ...(err.code === "HALT" ? { code: "HALT", reason: err.reason } : {}) })); }
+    try { ws.send(JSON.stringify({ id: msg.id, result: await handler(msg.tool, msg.args) })); } catch (err: any) { ws.send(JSON.stringify({ id: msg.id, error: err.message, ...(err.code === "HALT" ? { code: "HALT", reason: err.reason } : {}), ...(err.ambiguous ? { ambiguous: true } : {}) })); }
   };
   await new Promise<void>((res, rej) => { ws.onopen = () => res(); ws.onerror = () => rej(new Error("ws refused")); });
   if (version !== null) ws.send(JSON.stringify({ type: "hello", version, extensionId: "fake-id" }));

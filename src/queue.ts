@@ -85,9 +85,9 @@ export class Queue {
     if (o.error === undefined) {
       if (o.unverified) set("unverified", { result: o.result, error: o.unverified });
       else set("done", { result: o.result });
-    } else if (o.retryAt !== undefined && j.priority === 0) set("queued", { error: o.error, notBefore: o.retryAt, attempts: Math.max(0, j.attempts - 1) }); // not executed
+    } else if (o.ambiguous && !READ_ONLY.has(j.tool)) set("unverified", { error: o.error });
+    else if (o.retryAt !== undefined && j.priority === 0) set("queued", { error: o.error, notBefore: o.retryAt, attempts: Math.max(0, j.attempts - 1) }); // not executed
     else if (o.halt && j.priority === 0) set("queued", { error: o.error, attempts: Math.max(0, j.attempts - 1) }); // not executed; waits for resume
-    else if (o.ambiguous && !READ_ONLY.has(j.tool)) set("unverified", { error: o.error });
     else set("failed", { error: o.error }); // never auto-retry an outward action
     this.db.query(`DELETE FROM jobs WHERE state IN ('done','failed','unverified','cancelled') AND id <= (SELECT id FROM jobs WHERE state IN ('done','failed','unverified','cancelled') ORDER BY id DESC LIMIT 1 OFFSET ?)`).run(KEEP_FINAL);
     return this.get(id)!;
