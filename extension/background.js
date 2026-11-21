@@ -1018,32 +1018,61 @@ function pageFind(spec) {
       .filter((el) => el && visible(el));
   } else if (spec.scheduleClock) {
     // Button to open schedule post dialog (clock next to Post, NOT "View scheduled" count link)
-    const sel = 'button[aria-label*="Schedule" i]:not([aria-label*="View scheduled" i]), [data-test-icon*="clock"], svg#clock-medium';
+    const sel = [
+      'button[aria-label*="schedule" i]:not([aria-label*="view" i])',
+      '[role=button][aria-label*="schedule" i]:not([aria-label*="view" i])',
+      'button[aria-label*="clock" i]',
+      'button[aria-label*="later" i]',
+      '[data-test-icon*="clock" i]',
+      '[data-test-icon*="time" i]',
+      'svg#clock-medium',
+      'svg#clock-small',
+      'svg#clock-large',
+      '.share-actions__schedule-post-btn',
+      '.share-actions__schedule-btn',
+      '.share-box-footer__schedule-btn',
+      '[data-control-name="schedule_post"]',
+    ].join(', ');
     const hit = all.filter((el) => el.matches && el.matches(sel))
       .map((el) => el.closest('button,a,[role=button]'))
-      .find((el) => el && visible(el) && !/view scheduled/i.test(el.getAttribute('aria-label') || ''));
+      .find((el) => el && visible(el) && !/view.*scheduled|^\d+$/i.test((el.getAttribute('aria-label') || el.innerText || '').trim()));
     if (hit) {
       matches = [hit];
     } else {
-      const postBtn = all.find((el) => el.tagName === 'BUTTON' && visible(el) && /^(Post|Schedule)$/i.test((el.innerText || '').trim()));
+      const postBtn = all.find((el) => (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button')
+        && visible(el) && /^(Post|Schedule)$/i.test((el.innerText || el.getAttribute('aria-label') || '').trim()));
       if (postBtn && postBtn.parentElement) {
         let bar = postBtn.parentElement;
-        while (bar && bar.querySelectorAll('button, a').length < 3 && bar.parentElement) bar = bar.parentElement;
-        const candidates = [...bar.querySelectorAll('button, a')].filter((el) => el !== postBtn && visible(el) && !/view scheduled/i.test(el.getAttribute('aria-label') || ''));
+        while (bar && bar.querySelectorAll('button, a, [role=button]').length < 2 && bar.parentElement) bar = bar.parentElement;
+        const candidates = [...bar.querySelectorAll('button, a, [role=button]')].filter((el) =>
+          el !== postBtn && visible(el) && !/view.*scheduled|^\d+$/i.test((el.getAttribute('aria-label') || el.innerText || '').trim())
+        );
         const clock = candidates.find((el) => {
-          const aria = el.getAttribute('aria-label') || '';
-          return /schedule post|schedule for later|clock/i.test(aria) || el.querySelector('svg#clock-medium, [data-test-icon*="clock"]');
-        }) || candidates.at(-1);
+          const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+          const title = (el.getAttribute('title') || '').toLowerCase();
+          return /schedule|clock|time|later/.test(aria) || /schedule|clock|time|later/.test(title)
+            || el.querySelector('svg#clock-medium, svg#clock-small, [data-test-icon*="clock" i], [data-test-icon*="time" i], svg[class*="clock" i], use[href*="clock" i], use[*|href*="clock" i]');
+        }) || candidates.find((el) => el.querySelector('svg')) || candidates.at(-1);
         if (clock) matches = [clock];
       }
     }
   } else if (spec.viewScheduled) {
-    const sel = 'a[aria-label*="View scheduled" i], button[aria-label*="View scheduled" i], .share-actions__scheduled-post-btn';
-    const hit = all.filter((el) => el.matches && el.matches(sel)).map((el) => el.closest('button,a,[role=button]')).find((el) => el && visible(el));
+    const sel = [
+      'a[aria-label*="scheduled" i]',
+      'button[aria-label*="scheduled" i]',
+      '[role=button][aria-label*="scheduled" i]',
+      '.share-actions__scheduled-post-btn',
+      '[data-test-scheduled-post-btn]',
+      '[data-control-name="scheduled_posts"]',
+    ].join(', ');
+    const hit = all.filter((el) => el.matches && el.matches(sel))
+      .map((el) => el.closest('button,a,[role=button]'))
+      .find((el) => el && visible(el) && !/schedule for later|schedule post/i.test(el.getAttribute('aria-label') || ''));
     if (hit) {
       matches = [hit];
     } else {
-      const link = all.find((el) => visible(el) && el.tagName === 'A' && /^\d+$/.test((el.innerText || '').trim()));
+      const link = all.find((el) => visible(el) && (el.tagName === 'A' || el.tagName === 'BUTTON' || el.getAttribute('role') === 'button')
+        && (/^\d+$/.test((el.innerText || '').trim()) || /^\d+\s*scheduled/i.test((el.innerText || '').trim())));
       if (link) matches = [link];
     }
   } else if (spec.selector) {
@@ -1501,6 +1530,7 @@ async function inTab(url, fn) {
 function inComposer(fn) {
   return inTab(FEED_URL, async (target) => {
     await runStep('composer_open', 'Opening post composer...', 10, async () => {
+      if (await find(target, { editor: true })) return;
       await click(target, await waitFor(target, { label: 'Start a post' }, 30000));
     });
     return fn(target);
@@ -1574,7 +1604,11 @@ function publish({ text, media = [], at }) {
       for (const end = Date.now() + 30000; !verified && Date.now() < end; await sleep(3000)) {
         try {
           await click(target, await waitFor(target, { label: 'Start a post' }, 30000));
-          await openScheduled(target);
+          const hasScheduled = await openScheduled(target);
+          if (!hasScheduled) {
+            await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000)).catch(() => {});
+            continue;
+          }
           const items = await find(target, { scheduled: true });
           verified = Array.isArray(items) && items.some((e) => scheduledTextMatches(want, e));
           await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 5000)).catch(() => {});
@@ -1586,19 +1620,57 @@ function publish({ text, media = [], at }) {
 }
 
 // Composer > clock > "Scheduled (N)" tab, then wheel-scroll until the lazy list stops growing.
+// Returns true if the scheduled posts modal was opened, false if 0 scheduled posts exist.
 async function openScheduled(target) {
+  let hasScheduled = false;
   await runStep('open_scheduled', 'Opening scheduled posts...', 30, async () => {
-    const btn = (await find(target, { viewScheduled: true })) || (await find(target, { scheduleClock: true }));
-    if (btn) await click(target, btn);
-    else await click(target, await waitFor(target, { scheduleClock: true }, 30000));
-    await click(target, await waitFor(target, { label: 'Scheduled' }, 10000)).catch(() => {});
+    // If Scheduled posts list is already open, nothing to click
+    const alreadyOpen = await find(target, { scheduledCount: true });
+    if (alreadyOpen && alreadyOpen.count > 0) {
+      hasScheduled = true;
+      return;
+    }
+
+    // Wait briefly for composer editor to be ready so footer buttons are rendered
+    await waitFor(target, { editor: true }, 15000).catch(() => {});
+
+    // Look for viewScheduled (count link/button like "3" or "View scheduled") or scheduleClock
+    let btn = (await find(target, { viewScheduled: true })) || (await find(target, { scheduleClock: true }));
+    if (!btn) {
+      btn = await waitFor(target, { viewScheduled: true }, 2000).catch(() => null)
+        || await waitFor(target, { scheduleClock: true }, 2000).catch(() => null);
+    }
+    if (!btn) return;
+
+    await click(target, btn);
+
+    // If we clicked clock or viewScheduled, check if "Scheduled" tab needs clicking
+    const schedTab = await waitFor(target, { label: 'Scheduled' }, 3000).catch(() => null);
+    if (schedTab) {
+      await click(target, schedTab);
+      hasScheduled = true;
+    } else {
+      // If we clicked viewScheduled, we are already in the scheduled view.
+      // If we clicked clock and there is no Scheduled tab, user has 0 scheduled posts.
+      const isClock = !btn.label || !/^\d+$|scheduled/i.test(btn.label);
+      if (isClock) {
+        await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel'], exact: true }, 2000)).catch(() => {});
+        return;
+      }
+      hasScheduled = true;
+    }
     await sleep(2000);
   });
+
+  if (!hasScheduled) return false;
+
   // Stop when all N from the "Scheduled (N)" tab are loaded, or the count stops growing.
   await runStep('scroll', 'Loading scheduled posts list...', 60, async () => {
     let prev = -1;
     for (let stable = 0, loops = 0; stable < 3 && loops < 10; loops++) {
-      const { count, total, x, y } = await find(target, { scheduledCount: true });
+      const res = await find(target, { scheduledCount: true });
+      if (!res) return;
+      const { count, total, x, y } = res;
       if (!count || (total != null && count >= total)) return; // unknown total: rely on "stopped growing"
       stable = count === prev ? stable + 1 : 0;
       prev = count;
@@ -1607,11 +1679,21 @@ async function openScheduled(target) {
       await sleep(rand(700, 1200));
     }
   });
+
+  return true;
 }
 
 function listScheduled() {
   return inComposer(async (target) => {
-    await openScheduled(target);
+    const hasScheduled = await openScheduled(target);
+    if (!hasScheduled) {
+      if (currentAction) {
+        currentAction.timings.scroll_ms = 0;
+        currentAction.timings.extract_ms = 0;
+      }
+      await click(target, await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel', 'Close'], exact: true }, 2000)).catch(() => {});
+      return [];
+    }
     return runStep('extract', 'Extracting scheduled items...', 95, () => find(target, { scheduled: true }));
   });
 }
@@ -1619,7 +1701,8 @@ function listScheduled() {
 // `when` must be the exact string from listScheduled, e.g. "Thu, Oct 15, 2026 at 7:45 AM".
 function deleteScheduled({ when }) {
   return inComposer(async (target) => {
-    await openScheduled(target);
+    const hasScheduled = await openScheduled(target);
+    if (!hasScheduled) throw new Error(`No scheduled post at "${when}"`);
     const dots = await runStep('find', `Locating scheduled post (${when})...`, 40, async () => {
       const d = await find(target, { scheduledMenu: when });
       if (!d) throw new Error(`No scheduled post at "${when}"`);
