@@ -1399,11 +1399,29 @@ const forgetBotWindow = () => chrome.storage.local.remove('cli_botWindowId');
 chrome.runtime.onStartup.addListener(forgetBotWindow);
 chrome.runtime.onInstalled.addListener(forgetBotWindow);
 
+async function findExistingLinkedinTab() {
+  const sel = await selectedTab();
+  if (sel && isLinkedin(sel.url)) return sel;
+  const { cli_botWindowId: botWindowId } = await chrome.storage.local.get('cli_botWindowId');
+  if (botWindowId != null) {
+    const botTabs = (await chrome.tabs.query({ url: 'https://*.linkedin.com/*', windowId: botWindowId })).filter((t) => isLinkedin(t.url));
+    if (botTabs.length) return botTabs.find((t) => t.active) || botTabs[0];
+  }
+  const grouped = (await groupTabs()).filter((t) => isLinkedin(t.url));
+  if (grouped.length) return grouped.find((t) => t.active) || grouped[0];
+  const [tab] = (await chrome.tabs.query({ url: 'https://*.linkedin.com/*', active: true, lastFocusedWindow: true }))
+    .concat(await chrome.tabs.query({ url: 'https://*.linkedin.com/*', active: true }))
+    .filter((t) => isLinkedin(t.url));
+  return tab || (await chrome.tabs.query({ url: 'https://*.linkedin.com/*' })).find((t) => isLinkedin(t.url)) || null;
+}
+
 // ponytail: calls are serialized, so any group tab is idle; track busy tabs if handlers ever run in parallel.
 async function botTab(url) {
-  // Only reuse group tabs inside the bot window; older groups may sit in the user's window.
+  // Prefer selected tab, existing bot group tab, or any already open LinkedIn tab before creating windows.
   const { cli_botWindowId: botWindowId } = await chrome.storage.local.get('cli_botWindowId');
-  const tab = (await selectedTab()) || (await groupTabs()).find((t) => t.windowId === botWindowId && isLinkedin(t.url));
+  const tab = (await selectedTab())
+    || (await groupTabs()).find((t) => (botWindowId == null || t.windowId === botWindowId) && isLinkedin(t.url))
+    || (await findExistingLinkedinTab());
   if (tab) {
     await chrome.tabs.update(tab.id, { active: true }); // active in its own window so it renders; window focus untouched
     await loadUrl(tab.id, url);
@@ -2461,11 +2479,17 @@ const handlers = {
     return { ok: true };
   },
 
-  // Group tabs, plus the selected tab if it lives outside the group.
+  // Group tabs, plus the selected tab if it lives outside the group, or all open LinkedIn tabs.
   async listTabs() {
     const sel = await selectedTab();
     const tabs = await groupTabs();
     if (sel && !tabs.some((t) => t.id === sel.id)) tabs.push(sel);
+    if (!tabs.length) {
+      const allLinkedin = (await chrome.tabs.query({ url: 'https://*.linkedin.com/*' })).filter((t) => isLinkedin(t.url));
+      for (const t of allLinkedin) {
+        if (!tabs.some((existing) => existing.id === t.id)) tabs.push(t);
+      }
+    }
     return tabs.map((t) => ({ tabId: t.id, url: t.url, title: t.title, active: t.active, selected: t.id === sel?.id }));
   },
 
