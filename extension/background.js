@@ -1011,9 +1011,9 @@ function pageFind(spec) {
   if (spec.editor) {
     matches = all.filter((el) => visible(el) && isEditor(el) && !el.closest('.msg-overlay-container, .msg-overlay-list-bubble, .msg-form'));
   } else if (spec.input) {
-    matches = all
-      .filter((el) => el.tagName === 'LABEL' && el.innerText.replace('*', '').trim() === spec.input)
-      // LinkedIn's labels have no `for`, so fall back to the nearest input in the label's container.
+    const re = new RegExp('^' + spec.input, 'i');
+    const labelHits = all
+      .filter((el) => el.tagName === 'LABEL' && re.test(el.innerText.replace('*', '').trim()))
       .map((l) => {
         if (l.control) return l.control;
         for (let p = l.parentElement; p; p = p.parentElement) {
@@ -1023,6 +1023,23 @@ function pageFind(spec) {
         return null;
       })
       .filter((el) => el && visible(el));
+    if (labelHits.length) {
+      matches = labelHits;
+    } else {
+      const direct = all.filter((el) =>
+        (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && visible(el) &&
+        (re.test(el.getAttribute('aria-label') || '') || re.test(el.placeholder || '') || re.test(el.name || '') || re.test(el.id || ''))
+      );
+      if (direct.length) {
+        matches = direct;
+      } else if (spec.input.toLowerCase() === 'date') {
+        const dateInput = all.find((el) => el.tagName === 'INPUT' && visible(el) && (/date/i.test(el.type || '') || /calendar/i.test(el.getAttribute('aria-label') || '') || /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(el.value || '')));
+        if (dateInput) matches = [dateInput];
+      } else if (spec.input.toLowerCase() === 'time') {
+        const timeInput = all.find((el) => el.tagName === 'INPUT' && visible(el) && (/time/i.test(el.type || '') || /time/i.test(el.getAttribute('aria-label') || '') || /^\d{1,2}:\d{2}/.test(el.value || '')));
+        if (timeInput) matches = [timeInput];
+      }
+    }
   } else if (spec.scheduleClock) {
     // Button to open schedule post dialog (clock next to Post, NOT "View scheduled" count link)
     const sel = [
@@ -2294,14 +2311,17 @@ async function loadMyPosts(target, limit, feed = 'all', excludeHiring = false) {
 
 async function collectPosts(target, limit, excludeHiring = false, me = null) {
   const seen = new Map();
-  for (let stable = 0; seen.size < limit && stable < 2; ) {
+  for (let stable = 0; seen.size < limit && stable < 6; ) {
     const before = seen.size;
     for (const p of await find(target, { posts: true, excludeHiring, me })) {
       const key = p.url || `${p.author}|${p.text.slice(0, 200)}`;
       if (!seen.has(key)) seen.set(key, p);
     }
     stable = seen.size === before ? stable + 1 : 0;
-    if (seen.size < limit) await wheel(target, { x: rand(500, 800), y: rand(300, 500) }, rand(600, 1000));
+    if (seen.size < limit) {
+      await wheel(target, { x: rand(500, 800), y: rand(300, 500) }, rand(1500, 2500));
+      await sleep(rand(800, 1400));
+    }
   }
   return [...seen.values()].slice(0, limit);
 }
