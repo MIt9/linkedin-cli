@@ -127,7 +127,23 @@ test('pageFind finds viewScheduled link with digit text (e.g. "3")', () => {
   expect(hit.label).toBe('3');
 });
 
-test('pageFind does not confuse viewScheduled count link with scheduleClock', () => {
+test('pageFind prefers dedicated scheduleClock over viewScheduled count link', () => {
+  const clockBtn = mockElement('button', { ariaLabel: 'Schedule for later' });
+  const viewLink = mockElement('a', { innerText: '3', ariaLabel: 'View scheduled posts (3)' });
+  const postBtn = mockElement('button', { innerText: 'Post' });
+  const footer = mockElement('div', { children: [viewLink, clockBtn, postBtn] });
+  const doc = {
+    querySelectorAll: () => [footer, viewLink, clockBtn, postBtn],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [footer, viewLink, clockBtn, postBtn] },
+  };
+  const find = getPageFind(doc);
+  const clockHit = find({ scheduleClock: true });
+  expect(clockHit).not.toBeNull();
+  expect(clockHit.label).toBe('Schedule for later');
+});
+
+test('pageFind falls back to viewScheduled count link when no dedicated clock button exists', () => {
   const viewLink = mockElement('a', { innerText: '3', ariaLabel: 'View scheduled posts (3)' });
   const postBtn = mockElement('button', { innerText: 'Post' });
   const footer = mockElement('div', { children: [viewLink, postBtn] });
@@ -138,8 +154,8 @@ test('pageFind does not confuse viewScheduled count link with scheduleClock', ()
   };
   const find = getPageFind(doc);
   const clockHit = find({ scheduleClock: true });
-  // Should not pick viewLink as clock
-  expect(clockHit).toBeNull();
+  expect(clockHit).not.toBeNull();
+  expect(clockHit.label).toBe('View scheduled posts (3)');
   const viewHit = find({ viewScheduled: true });
   expect(viewHit).not.toBeNull();
 });

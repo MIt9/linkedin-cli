@@ -1042,7 +1042,7 @@ function pageFind(spec) {
     ].join(', ');
     const hit = all.filter((el) => el.matches && el.matches(sel))
       .map((el) => el.closest('button,a,[role=button]'))
-      .find((el) => el && visible(el) && !/view.*scheduled|^\d+$/i.test((el.getAttribute('aria-label') || el.innerText || '').trim()));
+      .find((el) => el && visible(el) && !/view.*scheduled/i.test(el.getAttribute('aria-label') || ''));
     if (hit) {
       matches = [hit];
     } else {
@@ -1052,14 +1052,15 @@ function pageFind(spec) {
         let bar = postBtn.parentElement;
         while (bar && bar.querySelectorAll('button, a, [role=button]').length < 2 && bar.parentElement) bar = bar.parentElement;
         const candidates = [...bar.querySelectorAll('button, a, [role=button]')].filter((el) =>
-          el !== postBtn && visible(el) && !/view.*scheduled|^\d+$/i.test((el.getAttribute('aria-label') || el.innerText || '').trim())
+          el !== postBtn && visible(el) && !/view.*scheduled/i.test(el.getAttribute('aria-label') || '')
         );
         const clock = candidates.find((el) => {
           const aria = (el.getAttribute('aria-label') || '').toLowerCase();
           const title = (el.getAttribute('title') || '').toLowerCase();
           return /schedule|clock|time|later/.test(aria) || /schedule|clock|time|later/.test(title)
             || el.querySelector('svg#clock-medium, svg#clock-small, [data-test-icon*="clock" i], [data-test-icon*="time" i], svg[class*="clock" i], use[href*="clock" i], use[*|href*="clock" i]');
-        }) || candidates.find((el) => el.querySelector('svg')) || candidates.at(-1);
+        }) || candidates.find((el) => el.querySelector('svg')) || candidates.at(-1)
+          || [...bar.querySelectorAll('button, a, [role=button]')].find((el) => el !== postBtn && visible(el));
         if (clock) matches = [clock];
       }
     }
@@ -1868,11 +1869,24 @@ async function connectPerson({ profile, note }) {
         throw new Error('LinkedIn requires their email to connect');
       }
       if (note) {
-        const addBtn = (await waitFor(target, { dialog: true, label: ['Add a note', 'Add note'], exact: true }, 5000).catch(() => null))
+        let addBtn = (await waitFor(target, { dialog: true, label: ['Add a note', 'Add note'], exact: true }, 5000).catch(() => null))
           || (await waitFor(target, { label: ['Add a note', 'Add note'], exact: true }, 3000).catch(() => null));
-        if (addBtn) await click(target, addBtn);
-        const field = (await waitFor(target, { dialog: true, invitationNote: true }, 5000).catch(() => null))
+        if (addBtn) {
+          await click(target, addBtn);
+          await sleep(600);
+        }
+        let field = (await waitFor(target, { dialog: true, invitationNote: true }, 8000).catch(() => null))
           || (await waitFor(target, { invitationNote: true }, 3000).catch(() => null));
+        if (!field && addBtn) {
+          const retryBtn = (await find(target, { dialog: true, label: ['Add a note', 'Add note'], exact: true }))
+            || (await find(target, { label: ['Add a note', 'Add note'], exact: true }));
+          if (retryBtn) {
+            await click(target, retryBtn);
+            await sleep(600);
+            field = (await waitFor(target, { dialog: true, invitationNote: true }, 5000).catch(() => null))
+              || (await waitFor(target, { invitationNote: true }, 3000).catch(() => null));
+          }
+        }
         if (!field) {
           const closeBtn = await waitFor(target, { dialog: true, label: ['Dismiss', 'Cancel', 'Close'], exact: true }, 5000).catch(() => null);
           if (closeBtn) await click(target, closeBtn).catch(() => {});
