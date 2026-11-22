@@ -12,21 +12,38 @@ function getPageFind(document) {
   return fn(document);
 }
 
-function mockElement(tag, { id = '', className = '', ariaLabel = '', innerText = '', attrs = {}, children = [] } = {}) {
+function mockElement(tag, {
+  id = '',
+  className = '',
+  ariaLabel = '',
+  innerText = '',
+  placeholder = '',
+  type = '',
+  value = '',
+  name = '',
+  attrs = {},
+  children = [],
+} = {}) {
   const el = {
     tagName: tag.toUpperCase(),
     id,
     className,
     innerText,
-    value: '',
+    placeholder,
+    type,
+    value,
+    name,
     disabled: false,
     parentElement: null,
     children: [],
-    getAttribute(name) {
-      if (name === 'aria-label') return ariaLabel || null;
-      if (name === 'role') return attrs.role || null;
-      if (name === 'data-test-icon') return attrs['data-test-icon'] || null;
-      return attrs[name] || null;
+    getAttribute(attrName) {
+      if (attrName === 'aria-label') return ariaLabel || attrs['aria-label'] || null;
+      if (attrName === 'role') return attrs.role || null;
+      if (attrName === 'data-test-icon') return attrs['data-test-icon'] || null;
+      if (attrName === 'type') return type || attrs.type || null;
+      if (attrName === 'placeholder') return placeholder || attrs.placeholder || null;
+      if (attrName === 'name') return name || attrs.name || null;
+      return attrs[attrName] || null;
     },
     getBoundingClientRect: () => ({ left: 10, top: 10, width: 20, height: 20 }),
     scrollIntoView: () => {},
@@ -198,4 +215,133 @@ test('listScheduled returns empty array when openScheduled returns false', async
   );
   const res = await listScheduled();
   expect(res).toEqual([]);
+});
+
+test('pageFind({ input: "Date" }) resolves input by aria-label when label text is absent or different', () => {
+  const unrelatedLabel = mockElement('label', { innerText: 'Schedule details' });
+  const input = mockElement('input', { ariaLabel: 'Date' });
+  const doc = {
+    querySelectorAll: () => [unrelatedLabel, input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [unrelatedLabel, input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Date' });
+  expect(hit).not.toBeNull();
+  expect(hit.label).toBe('Date');
+});
+
+test('pageFind({ input: "Date" }) resolves input by calendar aria-label fallback', () => {
+  const input = mockElement('input', { ariaLabel: 'Choose date from calendar' });
+  const doc = {
+    querySelectorAll: () => [input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Date' });
+  expect(hit).not.toBeNull();
+  expect(hit.label).toBe('Choose date from calendar');
+});
+
+test('pageFind({ input: "Date" }) resolves input by placeholder when label is absent', () => {
+  const input = mockElement('input', { placeholder: 'Date (MM/DD/YYYY)' });
+  const doc = {
+    querySelectorAll: () => [input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Date' });
+  expect(hit).not.toBeNull();
+});
+
+test('pageFind({ input: "Date" }) resolves input by type="date" when label and aria-label are absent', () => {
+  const input = mockElement('input', { type: 'date', id: 'schedule-date-picker' });
+  const doc = {
+    querySelectorAll: () => [input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Date' });
+  expect(hit).not.toBeNull();
+});
+
+test('pageFind({ input: "Date" }) resolves input by date-formatted value when label is absent or different', () => {
+  const differentLabel = mockElement('label', { innerText: 'When' });
+  const input = mockElement('input', { value: '11/22/2026' });
+  const doc = {
+    querySelectorAll: () => [differentLabel, input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [differentLabel, input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Date' });
+  expect(hit).not.toBeNull();
+  expect(hit.label).toBe('11/22/2026');
+});
+
+test('pageFind({ input: "Time" }) resolves input by aria-label when label text is absent or different', () => {
+  const unrelatedLabel = mockElement('label', { innerText: 'Select time slot' });
+  const input = mockElement('input', { ariaLabel: 'Time' });
+  const doc = {
+    querySelectorAll: () => [unrelatedLabel, input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [unrelatedLabel, input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Time' });
+  expect(hit).not.toBeNull();
+  expect(hit.label).toBe('Time');
+});
+
+test('pageFind({ input: "Time" }) resolves input by time aria-label fallback', () => {
+  const input = mockElement('input', { ariaLabel: 'Choose posting time' });
+  const doc = {
+    querySelectorAll: () => [input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Time' });
+  expect(hit).not.toBeNull();
+  expect(hit.label).toBe('Choose posting time');
+});
+
+test('pageFind({ input: "Time" }) resolves input by placeholder when label is absent', () => {
+  const input = mockElement('input', { placeholder: 'Time' });
+  const doc = {
+    querySelectorAll: () => [input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Time' });
+  expect(hit).not.toBeNull();
+});
+
+test('pageFind({ input: "Time" }) resolves input by type="time" when label and aria-label are absent', () => {
+  const input = mockElement('input', { type: 'time', id: 'schedule-time-picker' });
+  const doc = {
+    querySelectorAll: () => [input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Time' });
+  expect(hit).not.toBeNull();
+});
+
+test('pageFind({ input: "Time" }) resolves input by time-formatted value when label is absent or different', () => {
+  const input = mockElement('input', { value: '10:30 AM' });
+  const doc = {
+    querySelectorAll: () => [input],
+    querySelector: () => null,
+    body: { querySelectorAll: () => [input] },
+  };
+  const find = getPageFind(doc);
+  const hit = find({ input: 'Time' });
+  expect(hit).not.toBeNull();
+  expect(hit.label).toBe('10:30 AM');
 });
