@@ -155,6 +155,13 @@ Known cases:
 
 Do not summarise failures as "some actions failed"; list each one.
 
+**Research other authors (read-only)**
+```bash
+linkedin post list --profile https://www.linkedin.com/in/some-slug/ --limit 20
+```
+Compare `reactions`/`comments` and first lines of `text`. Reposts are included, so filter by
+`author`. The visit may be visible to that person; keep to a few profiles per session.
+
 ## Facts worth knowing
 
 - Reads are slow (the extension drives a real Chrome tab); one call can take

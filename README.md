@@ -129,6 +129,7 @@ Next: run `linkedin extension install` (prints the Chrome steps), then `linkedin
 linkedin people search --keywords "react tech lead" --network 2
 linkedin people profile https://www.linkedin.com/in/some-slug/ --no-details
 linkedin post list --limit 5
+linkedin post list --profile https://www.linkedin.com/in/some-slug/ --limit 20
 ```
 
 ### Довідка (`--help`)

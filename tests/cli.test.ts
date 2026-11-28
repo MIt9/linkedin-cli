@@ -34,4 +34,21 @@ describe("CLI help", () => {
     expect(DEFAULT_PORT).toBe(47851);
     expect(DEFAULT_STATE_DIR).toBe(join(homedir(), ".linkedin-cli"));
   });
+
+  test("people search accepts optional positional keywords as fallback", async () => {
+    const { DEFS, build } = await import("../src/commands");
+    const def = DEFS["people search"]!;
+    expect(build(def, {}, ["react lead"])).toMatchObject({
+      method: "call",
+      params: { tool: "searchPeople", args: { keywords: "react lead" } },
+    });
+    expect(build(def, { keywords: "explicit" }, ["fallback"])).toMatchObject({
+      method: "call",
+      params: { tool: "searchPeople", args: { keywords: "explicit" } },
+    });
+    expect(build(def, { title: "Tech Lead" }, [])).toMatchObject({
+      method: "call",
+      params: { tool: "searchPeople", args: { title: "Tech Lead" } },
+    });
+  });
 });

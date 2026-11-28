@@ -82,3 +82,56 @@ test('unscoped note lookup ignores message overlays and uses its local Send butt
   const find = new Function('document', 'getComputedStyle', `return (${source.slice(start, end)});`)(document, () => ({ visibility: 'visible' }));
   expect(find({ invitationNote: true })).toMatchObject({ value: 'Hello', send: { x: 30, y: 20 } });
 });
+
+test('waitInvitationPending defaults to 15s timeout', () => {
+  const source = readFileSync(new URL('../background.js', import.meta.url), 'utf8');
+  expect(source).toContain('async function waitInvitationPending(target, timeout = 15000)');
+});
+
+test('withdrawInvitations uses flexible dialog lookup and waitGone', async () => {
+  const source = readFileSync(new URL('../background.js', import.meta.url), 'utf8');
+  const start = source.indexOf('function withdrawInvitations(');
+  const end = source.indexOf('\n// ---------- Messaging', start);
+  const calls = [];
+  const withdraw = new Function('inTab', 'INVITES_URL', 'profileUrl', 'findInvitation', 'waitFor', 'click', 'waitGone', 'assertSafe', 'sleep', 'rand', `return (${source.slice(start, end)});`)(
+    async (_url, fn) => fn({}), (d) => d, (p) => p,
+    async () => ({ x: 1, y: 1 }),
+    async (_t, spec) => { calls.push({ waitFor: spec }); return { x: 2, y: 2 }; },
+    async (_t, btn) => { calls.push({ click: btn }); },
+    async (_t, spec, timeout) => { calls.push({ waitGone: spec, timeout }); },
+    async () => {}, async () => {}, () => 0,
+  );
+  const res = await withdraw({ profiles: ['https://www.linkedin.com/in/alice/'] });
+  expect(res).toEqual({ withdrawn: 1, results: [{ profile: 'https://www.linkedin.com/in/alice/', status: 'withdrawn' }] });
+  expect(calls.find((c) => c.waitFor)?.waitFor).toEqual({ dialog: true, label: ['Withdraw', 'Withdraw invitation'] });
+  expect(calls.find((c) => c.waitGone)).toEqual({ waitGone: { invitationAction: { profile: 'https://www.linkedin.com/in/alice/', label: 'Withdraw' } }, timeout: 10000 });
+});
+
+test('listInvitations clicks Load more when available and scrolls container otherwise', async () => {
+  const source = readFileSync(new URL('../background.js', import.meta.url), 'utf8');
+  const start = source.indexOf('function listInvitations(');
+  const end = source.indexOf('\n// Scrolls the invitation list', start);
+  let page = 0;
+  const actions = [];
+  const list = new Function('inTab', 'INVITES_URL', 'find', 'click', 'wheel', 'sleep', 'rand', `return (${source.slice(start, end)});`)(
+    async (_url, fn) => fn({}), (d) => d,
+    async (_t, spec) => {
+      if (spec.invitations) {
+        page++;
+        if (page === 1) return [{ profile: 'p1' }];
+        if (page === 2) return [{ profile: 'p1' }, { profile: 'p2' }];
+        return [{ profile: 'p1' }, { profile: 'p2' }];
+      }
+      if (spec.label) return page === 1 ? { x: 10, y: 20, disabled: false } : null;
+      if (spec.invitationsScroll) return { x: 333, y: 444 };
+      return null;
+    },
+    async (_t, btn) => { actions.push({ click: btn }); },
+    async (_t, pt) => { actions.push({ wheel: pt }); },
+    async () => {}, (min) => min,
+  );
+  const res = await list({ direction: 'sent', limit: 10 });
+  expect(res).toEqual([{ profile: 'p1' }, { profile: 'p2' }]);
+  expect(actions[0]).toEqual({ click: { x: 10, y: 20, disabled: false } });
+  expect(actions[1]).toEqual({ wheel: { x: 333, y: 444 } });
+});

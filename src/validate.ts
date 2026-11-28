@@ -74,6 +74,14 @@ const prep: Record<string, (a: any) => any> = {
     return { ...a, attachment: a.attachment ? checkAttachment(a.attachment) : undefined };
   },
   getComments: (a) => { str(a, "post"); return a; },
+  postAnalytics: (a) => { str(a, "post"); return a; },
+  listMyPosts: (a) => {
+    if (a.profile === undefined) return a;
+    str(a, "profile");
+    if (!/^https:\/\/([a-z]+\.)?linkedin\.com\/in\/[^/?#]+/.test(a.profile)) fail("INVALID", "profile must be a https://www.linkedin.com/in/... URL");
+    if (a.feed === "reactions") fail("INVALID", "`profile` cannot be combined with feed reactions");
+    return a;
+  },
   replyComment: (a) => { str(a, "post"); str(a, "commentId"); str(a, "text", 1250); return a; },
   likeComment: (a) => { str(a, "post"); str(a, "commentId"); return a; },
   commentPost: (a) => { str(a, "post"); str(a, "text", 1250); return a; },

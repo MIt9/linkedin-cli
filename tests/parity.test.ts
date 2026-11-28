@@ -25,6 +25,8 @@ const table: [string[], string, object][] = [
   [["message", "read", "--name", "N", "--limit", "3"], "readConversation", { name: "N", limit: 3 }],
   [["message", "send", "--profile", U, "--text", "t", "--attachment", DOC, "--confirm"], "sendMessage", { profile: U, text: "t", attachment: resolve(DOC) }],
   [["post", "list", "--limit", "3", "--feed", "reactions"], "listMyPosts", { limit: 3, feed: "reactions" }],
+  [["post", "list", "--profile", "https://www.linkedin.com/in/some-slug/"], "listMyPosts", { profile: "https://www.linkedin.com/in/some-slug/" }],
+  [["post", "analytics", P], "postAnalytics", { post: P }],
   [["comment", "list", P], "getComments", { post: P }],
   [["comment", "unanswered", "--posts", "3"], "unansweredComments", { posts: 3 }],
   [["comment", "reply", P, "--comment-id", "C", "--text", "t", "--confirm"], "replyComment", { post: P, commentId: "C", text: "t" }],

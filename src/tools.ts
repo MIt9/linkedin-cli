@@ -1,7 +1,7 @@
 // Internal action names = extension handler names (identical to linkedin-ex).
 export const READ_ONLY = new Set([
   "listScheduled", "searchPeople", "getProfile", "listNotifications", "searchJobs", "getJob", "jobTracker",
-  "searchPosts", "listInvitations", "listConversations", "readConversation", "listMyPosts", "getComments",
+  "searchPosts", "listInvitations", "listConversations", "readConversation", "listMyPosts", "postAnalytics", "getComments",
   "unansweredComments", "snapshot", "readPage", "listTabs", "useTab", "applyState",
 ]);
 // Count against the shared budget (15/h, 60/day) and the 20-30 s gap.

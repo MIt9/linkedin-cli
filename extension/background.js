@@ -185,6 +185,7 @@ const debuggerError = (e, operation) => {
   }
   return e;
 };
+const isExtensionAccessError = (e) => /Cannot access a chrome-extension:\/\/ URL of different extension/i.test(String(e?.message || e));
 const cdp = async (target, method, params) => {
   try { return await chrome.debugger.sendCommand(target, method, params); }
   catch (e) { throw debuggerError(e, method); }
@@ -346,7 +347,7 @@ function pageFind(spec) {
     return {
       name: top.h,
       top: topText.split('\n').map((l) => l.trim()).filter((l, i, a) => l && l !== a[i - 1]),
-      actions: [...top.s.querySelectorAll('button,a')].filter((el) => !nested.some((s) => s.contains(el)) && visible(el)).map(name).filter(Boolean),
+      actions: [...top.s.querySelectorAll('button,a,[role=button]')].filter((el) => !nested.some((s) => s.contains(el)) && visible(el)).map(name).filter(Boolean),
       sections,
       details: [...new Set(details)],
     };
@@ -530,6 +531,20 @@ function pageFind(spec) {
     return center(b);
   }
 
+  if (spec.invitationsScroll) {
+    const main = document.querySelector('main') || document.body;
+    const primary = all.filter((el) => main.contains(el) && clickable(el) && visible(el) && /^(Accept|Withdraw)$/.test((el.innerText || '').trim()));
+    let box = primary.at(-1) || main;
+    while (box && !(box.scrollHeight > box.clientHeight + 5 && /auto|scroll/.test(getComputedStyle(box).overflowY))) box = box.parentElement;
+    const targetEl = box || main;
+    const r = targetEl.getBoundingClientRect();
+    const vw = typeof innerWidth === 'number' ? innerWidth : r.right;
+    const vh = typeof innerHeight === 'number' ? innerHeight : r.bottom;
+    const left = Math.max(0, r.left), right = Math.min(vw, r.right);
+    const top = Math.max(0, r.top), bottom = Math.min(vh, r.bottom);
+    return right > left && bottom > top ? { x: (left + right) / 2, y: (top + bottom) / 2 } : null;
+  }
+
   // Jobs search list: cards delimited by dismiss buttons, data-(occludable-)job-id, or /jobs/view/ links.
   if (spec.jobs) {
     const main = document.querySelector('main') || document.body;
@@ -650,7 +665,21 @@ function pageFind(spec) {
 
   // ---- Posts & comments (new obfuscated UI: rely on ids, aria-labels, data-testid) ----
 
-  // Activity feed cards: { posts: true } -> [{ url, text, time, reactions, comments }]
+  const parseCount = (s) => {
+    const m = String(s || '').trim().match(/^(\d[\d,.\s]*)\s*([KMB])?$/i);
+    if (!m) return null;
+    const raw = m[1].replace(/\s+/g, '');
+    const suffix = (m[2] || '').toUpperCase();
+    if (suffix) {
+      const n = Number.parseFloat(raw.replace(/,/g, '.'));
+      if (!Number.isFinite(n)) return null;
+      return Math.round(n * (suffix === 'K' ? 1e3 : suffix === 'M' ? 1e6 : 1e9));
+    }
+    const digits = raw.replace(/[,.]/g, '');
+    return /^\d+$/.test(digits) ? Number(digits) : null;
+  };
+
+  // Activity feed cards: { posts: true } -> [{ url, text, time, reactions, comments, impressions }]
   if (spec.posts) {
     const urnRe = /urn:li:(?:activity|share|ugcPost):\d+/;
     const matchUrn = (str) => {
@@ -821,6 +850,23 @@ function pageFind(spec) {
       seen.add(key);
       const num = (re) => Number(([...card.querySelectorAll('button')].find((x) => re.test(x.getAttribute('aria-label') || ''))
         ?.innerText.replace(/\D/g, '')) || 0);
+      const impressionsOf = () => {
+        const body = card.querySelector('[data-testid=expandable-text-box]');
+        const analyticsLink = card.querySelector('a[href*="/analytics/post-summary/"]');
+        const candidates = analyticsLink
+          ? [analyticsLink, ...card.querySelectorAll('a, button, span')]
+          : [...card.querySelectorAll('a, button, span')];
+        for (const el of candidates) {
+          if (body && body.contains(el)) continue;
+          const label = `${el.innerText || ''} ${el.getAttribute?.('aria-label') || ''}`.trim();
+          const m = label.match(/(\d[\d,.\s]*[KMB]?)\s+impressions?\b/i);
+          if (m) {
+            const n = parseCount(m[1]);
+            if (n !== null) return n;
+          }
+        }
+        return null;
+      };
       const links = [...card.querySelectorAll('a')];
       const link = (spec.me ? links.find((a) => profilePath(a) && profilePath(a) !== spec.me) : null) || links.find(profilePath);
       return {
@@ -831,8 +877,63 @@ function pageFind(spec) {
         text,
         reactions: num(/^Reaction button state/),
         comments: num(/^Comment$/),
+        impressions: impressionsOf(),
       };
     }).filter(Boolean);
+  }
+
+  // Post analytics summary (/analytics/post-summary/urn:li:activity:.../).
+  if (spec.postAnalytics) {
+    const main = document.querySelector('main') || document.body;
+    const textLines = lines(main);
+    const hasImpressions = textLines.some((l) => /^Impressions$/i.test(l));
+    if (!hasImpressions) {
+      const joined = textLines.join(' ');
+      if (/analytics (?:are |is )?(?:not available|unavailable)|page not found|something went wrong|you don['’]t have access/i.test(joined)) {
+        return { error: 'Post analytics unavailable (post may be deleted, not yours, or restricted)' };
+      }
+      return null;
+    }
+    const metricFor = (re, prefer = 'before') => {
+      const idx = textLines.findIndex((l) => re.test(l));
+      if (idx === -1) return null;
+      const order = prefer === 'after' ? [idx + 1, idx - 1] : [idx - 1, idx + 1];
+      for (const pos of order) {
+        if (pos >= 0 && pos < textLines.length) {
+          const n = parseCount(textLines[pos]);
+          if (n !== null) return n;
+        }
+      }
+      return null;
+    };
+    const links = [];
+    const visitsIdx = textLines.findIndex((l) => /^Visits to links from this post$/i.test(l));
+    if (visitsIdx !== -1) {
+      for (let i = visitsIdx + 1; i < textLines.length; i++) {
+        if (/^(Premium|Who[’']s viewed|Top demographics|Analytics & tools|Discovery|Profile activity|Engagement)$/i.test(textLines[i])) break;
+        if (/^https?:\/\//i.test(textLines[i])) {
+          const visits = i + 1 < textLines.length ? parseCount(textLines[i + 1]) : null;
+          if (visits !== null) {
+            links.push({ url: textLines[i], visits });
+            i++;
+          }
+        }
+      }
+    }
+    return {
+      impressions: metricFor(/^Impressions$/i, 'before'),
+      membersReached: metricFor(/^Members reached$/i, 'before'),
+      profileViewers: metricFor(/^Profile viewers from this post$/i, 'before'),
+      followersGained: metricFor(/^Followers gained from this post$/i, 'before'),
+      socialEngagements: metricFor(/^Social engagements$/i, 'before'),
+      reactions: metricFor(/^Reactions$/i, 'after'),
+      comments: metricFor(/^Comments$/i, 'after'),
+      reposts: metricFor(/^Reposts$/i, 'after'),
+      saves: metricFor(/^Saves$/i, 'after'),
+      sends: metricFor(/^Sends on LinkedIn$/i, 'after'),
+      linkEngagements: metricFor(/^Link engagements$/i, 'before'),
+      links,
+    };
   }
 
   // Comments on an open post, grouped into threads. Replies are not nested in the DOM; they are only
@@ -1113,6 +1214,22 @@ function pageFind(spec) {
       const n = name(el).toLowerCase();
       return labels.some((l) => (spec.exact ? n === l : n.includes(l)));
     });
+    if (!spec.dialog && matches.length > 1) {
+      const main = document.querySelector('main');
+      const inMain = main ? matches.filter((el) => main.contains(el)) : [];
+      if (inMain.length) matches = inMain;
+    }
+    if (matches.length > 1 && typeof document.elementFromPoint === 'function') {
+      const vw = typeof innerWidth === 'number' ? innerWidth : Infinity;
+      const vh = typeof innerHeight === 'number' ? innerHeight : Infinity;
+      const unoccluded = matches.filter((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return true;
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return !hit || el.contains(hit) || hit.contains(el);
+      });
+      if (unoccluded.length) matches = unoccluded;
+    }
   }
   const el = spec.first ? matches[0] : (matches.length ? matches[matches.length - 1] : null); // dialogs render last in the DOM
   if (!el) return null;
@@ -1840,7 +1957,7 @@ async function invitationPending(target) {
   return !!profile?.actions?.some((action) => /^(pending|withdraw)/i.test(action));
 }
 
-async function waitInvitationPending(target, timeout = 10000) {
+async function waitInvitationPending(target, timeout = 15000) {
   for (const end = Date.now() + timeout; Date.now() < end; await sleep(500)) {
     if (await invitationPending(target)) return;
   }
@@ -2001,17 +2118,54 @@ function saveJob({ job }) {
 
 // Easy Apply, prepare only. The walker (apply.js) can click Next/Review and nothing else; Submit is never clicked.
 const evalApply = async (target, op) => {
-  const { result, exceptionDetails } = await cdp(target, 'Runtime.evaluate', { expression: `(${pageApply})(${JSON.stringify(op)})`, returnByValue: true });
-  if (exceptionDetails) throw new Error(exceptionDetails.exception?.description || 'evaluate failed');
-  if (result.value?.error) throw new Error(result.value.error);
-  return result.value;
+  let value;
+  try {
+    const { result, exceptionDetails } = await cdp(target, 'Runtime.evaluate', { expression: `(${pageApply})(${JSON.stringify(op)})`, returnByValue: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description || 'evaluate failed');
+    value = result.value;
+  } catch (e) {
+    if (!isExtensionAccessError(e)) throw e;
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId: target.tabId },
+      world: 'MAIN',
+      func: pageApply,
+      args: [op],
+    });
+    value = res?.result;
+  }
+  if (value?.error) throw new Error(value.error);
+  return value;
+};
+const clickApplyEl = async (target, el) => {
+  try {
+    await click(target, el);
+  } catch (e) {
+    if (!isExtensionAccessError(e)) throw e;
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId: target.tabId },
+      world: 'MAIN',
+      func: (px, py) => {
+        const hit = document.elementFromPoint(px, py);
+        const btn = hit?.closest?.('button, a, [role="button"]') || hit;
+        if (!btn) return { ok: false, error: 'Element not found at coordinates for fallback click' };
+        if (/submit\s+application/i.test((btn.innerText || btn.textContent || btn.getAttribute?.('aria-label') || '').trim())) {
+          return { ok: false, error: 'Refusing to click the final Submit button: the user submits themselves' };
+        }
+        btn.click();
+        return { ok: true };
+      },
+      args: [el.x, el.y],
+    });
+    if (!res?.result?.ok) throw new Error(res?.result?.error || 'Fallback click failed');
+    await jitter(300, 700);
+  }
 };
 const applyDriver = (target) => ({
   state: () => evalApply(target, { read: true }),
   fill: (key, value) => evalApply(target, { fill: { key, value } }),
   resume: (name) => evalApply(target, { resume: name }),
   follow: (on) => evalApply(target, { follow: on }),
-  clickNav: async (b) => { guardLabel(b.label); await click(target, b); },
+  clickNav: async (b) => { guardLabel(b.label); await clickApplyEl(target, b); },
   settle: () => sleep(1200),
 });
 
@@ -2023,7 +2177,7 @@ async function applyState() {
 function prepareApply({ job, resume, phone, follow, answers }) {
   return inTab(jobUrl(job), async (target) => {
     await waitFor(target, { job: true }, 20000);
-    await click(target, await evalApply(target, { open: true }));
+    await clickApplyEl(target, await evalApply(target, { open: true }));
     await sleep(1500);
     await evalApply(target, { read: true }); // throws if the dialog did not open
     return walkApply(applyDriver(target), { resume, phone, follow, answers });
@@ -2063,7 +2217,16 @@ function listInvitations({ direction = 'received', limit = 50 }) {
       const before = seen.size;
       for (const i of await find(target, { invitations: true })) if (!seen.has(i.profile)) seen.set(i.profile, i);
       stable = seen.size === before ? stable + 1 : 0;
-      if (seen.size < limit) await wheel(target, { x: rand(500, 800), y: rand(300, 500) }, rand(600, 1000));
+      if (seen.size >= limit) break;
+      const more = await find(target, { label: ['Load more', 'Show more'] });
+      if (more && !more.disabled) {
+        await click(target, more);
+        await sleep(rand(700, 1300));
+        stable = 0;
+        continue;
+      }
+      const pt = (await find(target, { invitationsScroll: true })) || { x: rand(500, 800), y: rand(300, 500) };
+      await wheel(target, pt, rand(600, 1000));
     }
     return [...seen.values()].slice(0, limit);
   });
@@ -2102,10 +2265,10 @@ function withdrawInvitations({ profiles }) {
       try {
         await click(target, await findInvitation(target, profile, 'Withdraw'));
         // Confirmation dialog: "Withdraw invitation?" -> Withdraw.
-        const confirm = await waitFor(target, { dialog: true, label: 'Withdraw', exact: true }, 5000).catch(() => null);
+        const confirm = await waitFor(target, { dialog: true, label: ['Withdraw', 'Withdraw invitation'] }, 5000).catch(() => null);
         if (confirm) await click(target, confirm);
-        await sleep(2000);
-        if (await find(target, { invitationAction: { profile, label: 'Withdraw' } })) throw new Error('did not take effect');
+        await waitGone(target, { invitationAction: { profile, label: 'Withdraw' } }, 10000)
+          .catch(() => { throw new Error('did not take effect'); });
         results.push({ profile, status: 'withdrawn' });
       } catch (e) {
         if (e.code === 'HALT') throw e; // security check: abort the whole batch
@@ -2295,12 +2458,14 @@ async function myProfile(target) {
 }
 
 // Accepts /feed/update/urn:li:activity:N/ and share links like /posts/name_slug-activity-N-xxxx/ (or ugcPost-N).
-const postUrl = (p) => {
+const postUrn = (p) => {
   const s = decodeURIComponent(String(p));
   const m = s.match(/urn:li:(activity|ugcPost|share):(\d+)/) || s.match(/[-_](activity|ugcPost|share)-(\d+)/);
   if (!m) throw new Error(`Not a post URL: ${p}`);
-  return `https://www.linkedin.com/feed/update/urn:li:${m[1]}:${m[2]}/`;
+  return `urn:li:${m[1]}:${m[2]}`;
 };
+const postUrl = (p) => `https://www.linkedin.com/feed/update/${postUrn(p)}/`;
+const postAnalyticsUrl = (p) => `https://www.linkedin.com/analytics/post-summary/${postUrn(p)}/`;
 
 // feed: 'all' = own posts, 'reactions' = posts you liked/reacted to.
 async function loadMyPosts(target, limit, feed = 'all', excludeHiring = false) {
@@ -2337,9 +2502,34 @@ function searchPosts({ keywords, datePosted, limit = 10, excludeHiring = false }
   });
 }
 
-function listMyPosts({ limit = 10, feed = 'all', excludeHiring = false }) {
+function listMyPosts({ limit = 10, feed = 'all', excludeHiring = false, profile }) {
   if (!['all', 'reactions'].includes(feed)) throw new Error(`Unknown feed: ${feed}`);
+  if (profile) {
+    const slug = new URL(profile).pathname.match(/^\/in\/[^/]+/)?.[0];
+    if (!slug) throw new Error(`Not a profile URL: ${profile}`);
+    // me = null: the first profile link on a card is its author.
+    const url = `https://www.linkedin.com${slug}/recent-activity/all/`;
+    return inTab(url, async (target) => {
+      for (let i = 0; i < 40 && !(await find(target, { posts: true, excludeHiring })).length; i++) await sleep(500);
+      return collectPosts(target, limit, excludeHiring);
+    });
+  }
   return inTab(FEED_URL, (target) => loadMyPosts(target, limit, feed, excludeHiring));
+}
+
+function postAnalytics({ post }) {
+  const urn = postUrn(post);
+  const analyticsUrl = postAnalyticsUrl(post);
+  return inTab(analyticsUrl, async (target) => {
+    const res = await waitFor(target, { postAnalytics: true }, 15000);
+    if (res?.error) throw new Error(res.error);
+    return {
+      url: postUrl(urn),
+      analyticsUrl,
+      urn,
+      ...res,
+    };
+  });
 }
 
 // Opens a post, expands every collapsed reply/comment list, returns threads with needsReply flags.
@@ -2576,6 +2766,8 @@ const handlers = {
 
   listMyPosts: (args) => serial(() => listMyPosts(args)),
 
+  postAnalytics: (args) => serial(() => postAnalytics(args)),
+
   getComments: (args) => serial(() => getComments(args)),
 
   unansweredComments: (args) => serial(() => unansweredComments(args)),
@@ -2634,7 +2826,7 @@ const handlers = {
 // Read-only tools release the chain after 3 min. serial() runs synchronously inside the handler, so chainLimit can be set around the call.
 // Keep in sync with READ_ONLY in src/tools.ts (tests/queue.test.ts checks it).
 const READ_ONLY = ['listScheduled', 'searchPeople', 'getProfile', 'listNotifications', 'searchJobs', 'getJob', 'jobTracker',
-  'searchPosts', 'listInvitations', 'listConversations', 'readConversation', 'listMyPosts', 'getComments',
+  'searchPosts', 'listInvitations', 'listConversations', 'readConversation', 'listMyPosts', 'postAnalytics', 'getComments',
   'unansweredComments', 'snapshot', 'readPage', 'listTabs', 'useTab', 'applyState'];
 for (const name of READ_ONLY) {
   const h = handlers[name];

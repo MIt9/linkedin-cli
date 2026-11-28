@@ -19,6 +19,7 @@ const TOOL_NAMES = {
   readConversation: 'Read chat',
   sendMessage: 'Send message',
   listMyPosts: 'My posts',
+  postAnalytics: 'Post analytics',
   getComments: 'Comments',
   unansweredComments: 'Unanswered comments',
   replyComment: 'Reply to comment',

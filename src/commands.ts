@@ -13,7 +13,7 @@ const E = (d: string, def: string | undefined, ...enum_: string[]): O => ({ k: "
 type Effect = "read" | "outward" | "destructive" | "local";
 type Meta = { d: string; fx: Effect; out: string; ex: string[]; notes?: string; opts?: Record<string, O> };
 type Def = Meta & {
-  pick?: (a: Record<string, any>) => string; tool?: string; pos?: string; posd?: string; posNum?: boolean; opts?: Record<string, O>; req?: string[]; fix?: (a: Record<string, any>) => Record<string, any>;
+  pick?: (a: Record<string, any>) => string; tool?: string; pos?: string; posd?: string; posNum?: boolean; posOpt?: boolean; opts?: Record<string, O>; req?: string[]; fix?: (a: Record<string, any>) => Record<string, any>;
   method?: "call" | "enqueue" | "queue"; qaction?: string; alias?: string[];
 };
 
@@ -47,13 +47,21 @@ export const DEFS: Record<string, Def> = {
     opts: { when: S("Exact `when` value from 'post scheduled'.") }, req: ["when"],
   },
   "post list": {
-    tool: "listMyPosts", d: "List your recent posts, or posts you liked/reacted to.", fx: "read",
-    out: "Array of { url, author, time, text, reactions, comments }.", ex: [`${L} post list --limit 5`, `${L} post list --feed reactions`],
+    tool: "listMyPosts", d: "List recent posts: yours, another person's (--profile), or posts you liked/reacted to.", fx: "read",
+    notes: "--profile opens that person's activity page, which may show up to them as a visit. Reposts are included; check `author`.",
+    out: "Array of { url, author, profile, time, text, reactions, comments, impressions } (impressions is null when unavailable).", ex: [`${L} post list --limit 5`, `${L} post list --feed reactions`, `${L} post list --profile https://www.linkedin.com/in/some-slug/ --limit 20`],
     opts: {
       limit: N(1, 50, "How many posts to return.", 10),
       feed: E('"all" = your own posts, "reactions" = posts you reacted to.', "all", "all", "reactions"),
+      profile: S("Read this person's posts instead of yours, e.g. https://www.linkedin.com/in/some-slug/ (not with --feed reactions)."),
       "exclude-hiring": B("Exclude hiring / vacancy posts.", false),
     },
+  },
+  "post analytics": {
+    tool: "postAnalytics", pos: "post", posd: "Post URL or URN containing urn:li:activity:... (or ugcPost / share), e.g. from 'post list'.",
+    d: "Read analytics for one of your LinkedIn posts (impressions, reach, profile activity, engagements, link clicks).", fx: "read",
+    out: "{ url, analyticsUrl, urn, impressions, membersReached, profileViewers, followersGained, socialEngagements, reactions, comments, reposts, saves, sends, linkEngagements, links }.",
+    ex: [`${L} post analytics https://www.linkedin.com/feed/update/urn:li:activity:123/`, `${L} post analytics urn:li:activity:123`],
   },
   "post search": {
     tool: "searchPosts", d: "Search LinkedIn posts, e.g. hiring posts.", fx: "read",
@@ -68,9 +76,9 @@ export const DEFS: Record<string, Def> = {
     req: ["keywords"],
   },
   "people search": {
-    tool: "searchPeople", d: "Search LinkedIn people (one page of ~10 cards).", fx: "read", notes: "Give at least one of --keywords, --title, --company.",
+    tool: "searchPeople", pos: "keywords", posd: "Free text search query (same as --keywords).", posOpt: true, d: "Search LinkedIn people (one page of ~10 cards).", fx: "read", notes: "Give at least one of positional KEYWORDS, --keywords, --title, --company.",
     out: "One page of cards { name, profile, action (Connect/Message/Follow/Pending), lines (headline, location, role, mutuals) } and hasNext. Use 'people profile' to check fit before connecting.",
-    ex: [`${L} people search --keywords "frontend developer react" --network 2 --network 3`, `${L} people search --title "Tech Lead" --company Acme --page 2`],
+    ex: [`${L} people search "frontend developer react" --network 2 --network 3`, `${L} people search --keywords "frontend developer react" --network 2 --network 3`, `${L} people search --title "Tech Lead" --company Acme --page 2`],
     opts: {
       keywords: S('Free text, e.g. "frontend developer react".'), title: S("Current title keyword filter."), company: S("Company name keyword filter."),
       network: { k: "mn", min: 1, max: 3, enum: ["1", "2", "3"], d: "Connection degree filter: 1, 2 or 3 (3 = 3rd+). Repeat for several." }, page: N(1, 100, "Result page number."),
@@ -310,7 +318,13 @@ const num = (f: string, v: string, o: O) => {
 
 // Flags -> {method, params}. Deep validation (files, lengths, targets) is the service's job.
 export function build(def: Def, values: Record<string, any>, positionals: string[]): { method: string; params: object } {
-  if (def.pos ? positionals.length !== 1 : positionals.length) usage(def.pos ? `Expected exactly one ${def.pos.toUpperCase()} argument` : `Unexpected argument: ${positionals[0]}`);
+  if (def.pos) {
+    if (def.posOpt ? positionals.length > 1 : positionals.length !== 1) {
+      usage(def.posOpt ? `Expected at most one ${def.pos.toUpperCase()} argument` : `Expected exactly one ${def.pos.toUpperCase()} argument`);
+    }
+  } else if (positionals.length) {
+    usage(`Unexpected argument: ${positionals[0]}`);
+  }
   for (const r of def.req ?? []) if (values[r] === undefined) usage(`--${r} is required`);
   const args: Record<string, any> = {};
   for (const [f, o] of Object.entries(def.opts ?? {})) {
@@ -319,7 +333,10 @@ export function build(def: Def, values: Record<string, any>, positionals: string
     if (o.enum) for (const x of Array.isArray(v) ? v : [v]) if (!o.enum.includes(x)) usage(`--${f} must be one of ${o.enum.join("|")}`);
     args[o.as ?? camel(f)] = o.k === "n" ? num(f, v, o) : o.k === "mn" ? (v as string[]).map((x) => num(f, x, o)) : v;
   }
-  if (def.pos) args[def.pos === "tool" || def.pos === "id" ? "_pos" : def.pos] = def.posNum ? num(def.pos, positionals[0]!, { k: "n", d: "" }) : positionals[0];
+  if (def.pos && positionals[0] !== undefined) {
+    const k = def.pos === "tool" || def.pos === "id" ? "_pos" : def.pos;
+    if (args[k] === undefined) args[k] = def.posNum ? num(def.pos, positionals[0], { k: "n", d: "" }) : positionals[0];
+  }
   const confirm = !!values.confirm;
   const accountMode = values["account-mode"];
   if (accountMode !== undefined && accountMode !== "standard" && accountMode !== "premium") usage("--account-mode must be standard or premium");
@@ -355,7 +372,7 @@ export function spec(key: string): Spec {
   if (def.tool || def.pick || def.method === "enqueue") options["account-mode"] = { type: "enum", required: false, repeatable: false, description: "Override the configured LinkedIn account mode for this action.", values: ["standard", "premium"] };
   return {
     description: def.d, sideEffect: def.fx, notes: def.notes, output: def.out, examples: def.ex, ...(def.alias && { aliases: def.alias }),
-    ...(def.pos && { positional: { name: def.pos.toUpperCase(), ...optSpec({ k: def.posNum ? "n" : "s", d: def.posd ?? "" }, true) } }), options,
+    ...(def.pos && { positional: { name: def.pos.toUpperCase(), ...optSpec({ k: def.posNum ? "n" : "s", d: def.posd ?? "" }, !def.posOpt) } }), options,
   };
 }
 
