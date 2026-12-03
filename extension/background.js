@@ -1628,24 +1628,32 @@ async function linkedinTab() {
 
 // ---------- Posting ----------
 
-async function attachMedia(target, files) {
+// Clicks each opener in turn until one raises a file chooser, then sets the files exactly once.
+// Only the opening is retried; nothing after DOM.setFileInputFiles is, so files can't be attached twice.
+async function chooseFiles(target, files, openers, timeout) {
   await cdp(target, 'Page.enable');
   await cdp(target, 'DOM.enable');
   await cdp(target, 'Page.setInterceptFileChooserDialog', { enabled: true });
   try {
-    let chooser = nextEvent(target, 'Page.fileChooserOpened', 15000);
-    await click(target, await waitFor(target, { label: ['Media', 'Add media', 'Add a photo', 'Add a video'] }, 15000));
-    let opened = await chooser.catch(() => null);
-    if (!opened) {
-      // Some composer versions open a media dialog first.
-      chooser = nextEvent(target, 'Page.fileChooserOpened', 15000);
-      await click(target, await waitFor(target, { label: ['Upload from computer', 'Select files to begin'] }, 15000));
-      opened = await chooser;
+    for (const opener of openers) {
+      // Handled at once: the timeout can fire while the (slow, human-like) click is still running.
+      const chooser = nextEvent(target, 'Page.fileChooserOpened', timeout).catch(() => null);
+      await click(target, await opener());
+      const opened = await chooser;
+      if (opened) return await cdp(target, 'DOM.setFileInputFiles', { files, backendNodeId: opened.backendNodeId });
     }
-    await cdp(target, 'DOM.setFileInputFiles', { files, backendNodeId: opened.backendNodeId });
+    throw new Error('Page.fileChooserOpened not received');
   } finally {
     await cdp(target, 'Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
   }
+}
+
+async function attachMedia(target, files) {
+  await chooseFiles(target, files, [
+    () => waitFor(target, { label: ['Media', 'Add media', 'Add a photo', 'Add a video'] }, 15000),
+    // Some composer versions open a media dialog first.
+    () => waitFor(target, { label: ['Upload from computer', 'Select files to begin'] }, 15000),
+  ], 15000);
   // Media editor step: "Next"/"Done" becomes enabled once upload finishes (video can take minutes).
   await click(target, await waitFor(target, { label: ['Next', 'Done'], exact: true }, 5 * 60000, { enabled: true }));
   await waitGone(target, { label: ['Alternative text', 'Tag'], exact: false }, 15000).catch(() => {});
@@ -2376,19 +2384,17 @@ function readConversation({ name, profile, limit = 30 }) {
 
 // Attaches a local file via the composer's paperclip; waits until its chip shows and the upload is done.
 async function attachToChat(target, file, chatSpec) {
-  await cdp(target, 'Page.enable');
-  await cdp(target, 'DOM.enable');
-  await cdp(target, 'Page.setInterceptFileChooserDialog', { enabled: true });
-  try {
+  // Re-read on every attempt: the composer may still be moving or re-rendering after the chat opened.
+  const paperclip = async () => {
     const chat = await find(target, chatSpec);
+    if (chat?.error) throw new Error(chat.error);
     if (!chat?.attach) throw new Error('Attachment button not found in the recipient conversation');
-    const chooser = nextEvent(target, 'Page.fileChooserOpened', 10000);
-    await click(target, chat.attach);
-    const opened = await chooser;
-    await cdp(target, 'DOM.setFileInputFiles', { files: [file], backendNodeId: opened.backendNodeId });
-  } finally {
-    await cdp(target, 'Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
-  }
+    return chat.attach;
+  };
+  await chooseFiles(target, [file], [paperclip, async () => {
+    await cdp(target, 'Page.bringToFront');
+    return paperclip();
+  }], 10000);
   const base = file.split('/').pop();
   const end = Date.now() + 2 * 60000;
   while (Date.now() < end) {
