@@ -12,7 +12,7 @@ import { FINAL, parseRateLimit, Queue, type Job } from "./queue";
 import { BUDGET, CHECK_ONLY, DID_OUTWARD, HANDLERS, isOutward, needsConfirm, READ_ONLY } from "./tools";
 import { prepare, verifyScheduled } from "./validate";
 
-const HOUR = 36e5, DAY = 864e5, INVITE_LIMIT = 20;
+const HOUR = 36e5, DAY = 864e5, INVITE_LIMIT = Number(process.env.LINKEDIN_CLI_LIMIT_INVITES ?? 20);
 const isHaltText = (e?: string) => /^(Halted since|STOPPED\.)/.test(e || "");
 const isAmbiguous = (e?: string) => /^(UNVERIFIED:|Extension (disconnected|reconnected)|Service stopped)|timed out(?:\s*\(tab \d+ left as is for inspection\))?$/.test(e || "");
 const envNum = (k: string, d: number) => (process.env[k] === undefined ? d : Number(process.env[k]));
